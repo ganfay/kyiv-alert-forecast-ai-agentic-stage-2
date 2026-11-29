@@ -125,6 +125,30 @@ def compute_continuation_target(
     return pd.Series(targets, index=grid, name="target_active_at_1h", dtype=int)
 
 
+def compute_dynamic_splits(
+    snapshot_ts: pd.Timestamp,
+    neighbor_max_ts: Optional[pd.Timestamp] = None,
+    train_start: pd.Timestamp = TRAIN_START,
+    val_days: int = 28,
+    test_days: int = 28,
+) -> Tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Compute chronological Train/Val/Test bounds capped by joint data coverage."""
+    snap_utc = _ensure_utc_ts(snapshot_ts)
+    effective_end = snap_utc.floor("h")
+    if neighbor_max_ts is not None and not pd.isna(neighbor_max_ts):
+        neigh_utc = _ensure_utc_ts(neighbor_max_ts)
+        effective_end = min(effective_end, (neigh_utc + pd.Timedelta(hours=1)).floor("h"))
+
+    test_start = effective_end - pd.Timedelta(days=test_days)
+    val_start = test_start - pd.Timedelta(days=val_days)
+    train_start_utc = _ensure_utc_ts(train_start)
+    if val_start <= train_start_utc:
+        raise ValueError(
+            f"Insufficient history for dynamic splits: val_start={val_start} <= train_start={train_start_utc}."
+        )
+    return train_start_utc, val_start, test_start, effective_end
+
+
 def split_time_series(
     df: pd.DataFrame,
     train_start: pd.Timestamp = TRAIN_START,

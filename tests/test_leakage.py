@@ -448,3 +448,41 @@ def test_p1_28_features_spatial_and_onset_rate_14d_uniform_vs_single(sample_data
     # When no East event yet -> capped at CAP_HOURS_SINCE_EVENT
     t_early = pd.Timestamp("2026-08-01 10:00:00", tz="UTC")
     assert mat.loc[t_early, "east_corridor_hours_since_last_start"] == CAP_HOURS_SINCE_EVENT
+
+
+def test_nested_overlapping_kyiv_alerts_single_equals_matrix():
+    """Overlapping/nested Kyiv alert intervals must yield exact parity and <=60m per hour."""
+    alerts = pd.DataFrame(
+        [
+            {
+                "started_at": pd.Timestamp("2026-08-01 10:00:00", tz="UTC"),
+                "finished_at": pd.Timestamp("2026-08-01 15:00:00", tz="UTC"),
+                "duration_minutes": 300.0,
+            },
+            {
+                "started_at": pd.Timestamp("2026-08-01 11:00:00", tz="UTC"),
+                "finished_at": pd.Timestamp("2026-08-01 12:00:00", tz="UTC"),
+                "duration_minutes": 60.0,
+            },
+        ]
+    )
+    empty_neigh = pd.DataFrame(columns=["region", "started_at"])
+    grid = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-08-01 09:00:00", tz="UTC"),
+            pd.Timestamp("2026-08-01 11:30:00", tz="UTC"),
+            pd.Timestamp("2026-08-01 12:00:00", tz="UTC"),
+            pd.Timestamp("2026-08-01 13:00:00", tz="UTC"),
+            pd.Timestamp("2026-08-01 15:30:00", tz="UTC"),
+        ]
+    )
+
+    mat = build_feature_matrix(grid, alerts, empty_neigh)
+    # 13:00: nested 11:00-12:00 ended, outer 10:00-15:00 MUST STILL BE ACTIVE!
+    assert mat.loc[pd.Timestamp("2026-08-01 13:00:00", tz="UTC"), "kyiv_is_active_at_T"] == 1.0
+    assert (mat["kyiv_minutes_last_1h"] <= 60.0 + 1e-9).all()
+
+    for t in grid:
+        single = extract_single_timestamp_features(t, alerts, empty_neigh)
+        for col in single:
+            assert mat.loc[t, col] == pytest.approx(single[col], abs=1e-11)

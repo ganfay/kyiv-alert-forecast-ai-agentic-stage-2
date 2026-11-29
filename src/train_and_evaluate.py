@@ -59,6 +59,7 @@ from src.data.grid import (
     TRAIN_START,
     VAL_START,
     compute_continuation_target,
+    compute_dynamic_splits,
     compute_target,
     make_hourly_grid,
     split_time_series,
@@ -120,6 +121,7 @@ def compute_metrics(
 
 def _resolve_split_boundaries(
     snapshot_ts: pd.Timestamp,
+    neighbor_max_ts: Optional[pd.Timestamp] = None,
     latest: bool = False,
     split_end: Optional[str] = None,
 ) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp, pd.Timestamp]:
@@ -135,19 +137,10 @@ def _resolve_split_boundaries(
         val_start = test_start - pd.Timedelta(days=28)
         return TRAIN_START, val_start, test_start, test_end
 
-    if latest:
-        test_end = snap_floor
-        test_start = test_end - pd.Timedelta(days=28)
-        val_start = test_start - pd.Timedelta(days=28)
-        return TRAIN_START, val_start, test_start, test_end
+    if latest or snap_floor < TEST_END:
+        return compute_dynamic_splits(snapshot_ts, neighbor_max_ts=neighbor_max_ts)
 
-    if snap_floor >= TEST_END:
-        return TRAIN_START, VAL_START, TEST_START, TEST_END
-
-    test_end = snap_floor
-    test_start = test_end - pd.Timedelta(days=28)
-    val_start = test_start - pd.Timedelta(days=28)
-    return TRAIN_START, val_start, test_start, test_end
+    return TRAIN_START, VAL_START, TEST_START, TEST_END
 
 
 def _prep_cont_lr_df(X: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
@@ -197,8 +190,9 @@ def run_training(
     )
 
     # 2. Build Grid & Targets
+    neighbor_max_ts = neighbor_df["started_at"].max()
     train_start, val_start, test_start, test_end = _resolve_split_boundaries(
-        snap_ts, latest=latest, split_end=split_end
+        snap_ts, neighbor_max_ts=neighbor_max_ts, latest=latest, split_end=split_end
     )
     logger.info("Building hourly grid [%s to %s)...", train_start, test_end)
     grid = make_hourly_grid(train_start, test_end)

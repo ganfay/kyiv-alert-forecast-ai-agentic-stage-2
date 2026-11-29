@@ -138,14 +138,14 @@ Python 3.10+ is supported (tested on Python 3.14).
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-username/kyiv-alert-forecast.git
-cd kyiv-alert-forecast
+git clone https://github.com/ganfay/kyiv-alert-forecast-ai-agentic-stage-2.git
+cd kyiv-alert-forecast-ai-agentic-stage-2
 
 # Create virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Install locked dependencies
+# Install dependencies (or editable install: pip install -e .[dev])
 pip install -r requirements.txt
 ```
 
@@ -159,7 +159,7 @@ pytest -v
 
 Expected output:
 ```text
-============================== 31 passed in 2.52s ==============================
+============================== 38 passed in 1.60s ==============================
 ```
 
 ### 3. Sync Data & Train Models

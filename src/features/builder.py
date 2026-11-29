@@ -581,10 +581,22 @@ def build_feature_matrix(
                 east_hours_since_arr = _hours_since_last_event(east_ns, grid_ns)
                 lo_east = np.searchsorted(east_ns, grid_ns - 12 * _NS_PER_HOUR, side="left")
                 hi_east = np.searchsorted(east_ns, grid_ns, side="left")
-                active_east = np.flatnonzero(hi_east > lo_east)
-                for gi in active_east:
-                    dt_hours = (grid_ns[gi] - east_ns[lo_east[gi] : hi_east[gi]]) / float(_NS_PER_HOUR)
-                    east_decay_12h[gi] = float(np.sum(np.power(0.5, dt_hours / 3.0)))
+                counts = hi_east - lo_east
+                active_east = np.flatnonzero(counts > 0)
+                if len(active_east) > 0:
+                    act_lo = lo_east[active_east]
+                    act_cnt = counts[active_east]
+                    seg_starts = np.zeros(len(active_east), dtype=np.int64)
+                    if len(active_east) > 1:
+                        seg_starts[1:] = np.cumsum(act_cnt[:-1])
+                    total_pairs = int(act_cnt.sum())
+                    event_idx = np.repeat(act_lo - seg_starts, act_cnt) + np.arange(
+                        total_pairs, dtype=np.int64
+                    )
+                    grid_rep = np.repeat(grid_ns[active_east], act_cnt)
+                    dt_hours = (grid_rep - east_ns[event_idx]) / float(_NS_PER_HOUR)
+                    weights = np.power(0.5, dt_hours / 3.0)
+                    east_decay_12h[active_east] = np.add.reduceat(weights, seg_starts)
 
             ws_ns = n_starts_ns[n_df["region"].isin(WEST_SOUTH_REGIONS).to_numpy()]
             if len(ws_ns) > 0:
