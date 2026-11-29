@@ -14,6 +14,7 @@ from src.data.fetcher import (
     DEFAULT_SNAPSHOTS_DIR,
     DEFAULT_VOLUNTEER_CSV,
     PROJECT_ROOT,
+    ProgressCallback,
     fetch_kyiv_digital_snapshot,
     fetch_volunteer_dataset,
     get_latest_snapshot,
@@ -344,13 +345,19 @@ class AlertForecastService:
         self.models_dir = Path(models_dir)
         self.metrics_path = Path(metrics_path)
 
-    def sync(self, force: bool = False, now_utc: Optional[datetime] = None) -> SystemStatus:
+    def sync(
+        self,
+        force: bool = False,
+        now_utc: Optional[datetime] = None,
+        progress_callback: Optional[ProgressCallback] = None,
+    ) -> SystemStatus:
         """Download or refresh Kyiv Digital and volunteer datasets."""
         try:
             sync_datasets(
                 snapshots_dir=self.snapshots_dir,
                 volunteer_path=self.volunteer_path,
                 force_fetch=force,
+                progress_callback=progress_callback,
             )
         except Exception as exc:
             raise DataSyncError(
@@ -358,6 +365,37 @@ class AlertForecastService:
                 hint="Перевірте доступ до інтернету та повторіть `./kyiv-forecast sync`.",
             ) from exc
         return self.status(now_utc=now_utc)
+
+    def reset_cache(self) -> Dict[str, int]:
+        """Remove downloaded datasets and trained model artifacts to simulate a cold start."""
+        snapshots_removed = 0
+        if self.snapshots_dir.exists():
+            for path in self.snapshots_dir.glob("stats_*.html"):
+                if path.is_file():
+                    path.unlink()
+                    snapshots_removed += 1
+
+        volunteer_removed = 0
+        if self.volunteer_path.exists() and self.volunteer_path.is_file():
+            self.volunteer_path.unlink()
+            volunteer_removed = 1
+
+        models_removed = 0
+        if self.models_dir.exists():
+            for path in self.models_dir.glob("*.joblib"):
+                if path.is_file():
+                    path.unlink()
+                    models_removed += 1
+            meta_path = self.models_dir / "metadata.json"
+            if meta_path.is_file():
+                meta_path.unlink()
+                models_removed += 1
+
+        return {
+            "snapshots_removed": snapshots_removed,
+            "volunteer_removed": volunteer_removed,
+            "models_removed": models_removed,
+        }
 
     def status(self, now_utc: Optional[datetime] = None) -> SystemStatus:
         """Inspect local datasets, latest alert state, and model readiness without network calls."""

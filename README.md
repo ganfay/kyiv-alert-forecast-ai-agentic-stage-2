@@ -159,15 +159,19 @@ pytest -v
 
 Expected output:
 ```text
-============================== 38 passed in 1.60s ==============================
+============================== 40 passed in 2.96s ==============================
 ```
 
 ### 3. Sync Data & Train Models
 
-Raw datasets (`data/`) and trained weights (`reports/models/`) are excluded from Git and synced on demand:
+Raw datasets (`data/`) and trained weights (`reports/models/`) are excluded from Git and synced on demand (or auto-bootstrapped on your first `./kyiv-forecast` run):
 
 ```bash
-# Download fresh Kyiv Digital HTML & volunteer neighbor CSV, then train and evaluate
+# Zero-config first run (downloads fresh data, trains models, prints forecast)
+./kyiv-forecast
+
+# Or explicitly download data, reset local cache, and train with full reports
+./kyiv-forecast reset
 ./kyiv-forecast sync
 ./kyiv-forecast train
 ```
@@ -187,10 +191,11 @@ The `./kyiv-forecast` wrapper automatically uses `.venv` (even without activatin
 ./kyiv-forecast -t "18:30"
 ./kyiv-forecast -t "-2h" --offline
 
-# Operational inspection commands
+# Operational inspection & cache management commands
 ./kyiv-forecast status
 ./kyiv-forecast history -n 10
 ./kyiv-forecast sync -f
+./kyiv-forecast reset
 ```
 
 Output example (`./kyiv-forecast -t "2026-10-12 18:00:00"`):

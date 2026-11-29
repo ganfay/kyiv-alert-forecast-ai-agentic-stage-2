@@ -4,8 +4,10 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import re
-from typing import Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 import requests
+
+ProgressCallback = Callable[[str, int, Optional[int], bool], None]
 
 logger = logging.getLogger(__name__)
 
@@ -45,11 +47,68 @@ def get_latest_snapshot(snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR) -> Optional
     return snapshots[-1] if snapshots else None
 
 
+def _download_payload(
+    url: str,
+    stage: str,
+    timeout: int,
+    headers: Optional[Dict[str, str]] = None,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Fetch an HTTP response, streaming 128 KB chunks when progress_callback is set."""
+    req_kwargs: Dict[str, Any] = {"timeout": timeout}
+    if headers is not None:
+        req_kwargs["headers"] = headers
+    if progress_callback is not None:
+        req_kwargs["stream"] = True
+
+    response = requests.get(url, **req_kwargs)
+    try:
+        response.raise_for_status()
+        encoding = getattr(response, "encoding", None)
+        if progress_callback is None:
+            raw_content = getattr(response, "content", None)
+            raw_text = getattr(response, "text", None)
+            return raw_content, raw_text
+
+        resp_headers = getattr(response, "headers", None) or {}
+        content_enc = (resp_headers.get("Content-Encoding") or resp_headers.get("content-encoding") or "").strip().lower()
+        raw_len = resp_headers.get("Content-Length") or resp_headers.get("content-length")
+        try:
+            # iter_content() yields decompressed bytes, so Content-Length only matches when unencoded
+            total_bytes = int(raw_len) if (raw_len is not None and content_enc in {"", "identity"}) else None
+        except (TypeError, ValueError):
+            total_bytes = None
+
+        if hasattr(response, "iter_content"):
+            chunks = bytearray()
+            progress_callback(stage, 0, total_bytes, False)
+            for chunk in response.iter_content(chunk_size=131072):
+                if chunk:
+                    chunks.extend(chunk)
+                    progress_callback(stage, len(chunks), total_bytes, False)
+            raw_bytes = bytes(chunks)
+            progress_callback(stage, len(raw_bytes), total_bytes, True)
+            text_enc = encoding if (encoding and encoding.lower() not in {"iso-8859-1", "latin-1"}) else "utf-8"
+            return raw_bytes, raw_bytes.decode(text_enc, errors="replace")
+
+        raw_content = getattr(response, "content", None)
+        raw_text = getattr(response, "text", None)
+        if raw_content is None and raw_text is not None:
+            raw_content = raw_text.encode(encoding or "utf-8")
+        size = len(raw_content) if raw_content is not None else 0
+        progress_callback(stage, size, total_bytes, True)
+        return raw_content, raw_text
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+
+
 def fetch_kyiv_digital_snapshot(
     snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
     force_fetch: bool = False,
     timeout: int = 30,
     max_age_seconds: Optional[float] = None,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> Path:
     """Fetch Kyiv Digital alerts HTML page, archiving a timestamped snapshot.
 
@@ -84,10 +143,14 @@ def fetch_kyiv_digital_snapshot(
             "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         )
     }
-    response = requests.get(KYIV_DIGITAL_URL, headers=headers, timeout=timeout)
-    response.raise_for_status()
-
-    content = response.text
+    raw_bytes, text = _download_payload(
+        KYIV_DIGITAL_URL,
+        stage="kyiv_digital",
+        timeout=timeout,
+        headers=headers,
+        progress_callback=progress_callback,
+    )
+    content = text if text is not None else (raw_bytes or b"").decode("utf-8", errors="replace")
     if "<table" not in content or "Повітряна тривога" not in content:
         raise ValueError("Response does not appear to be a valid Kyiv Digital alert page.")
 
@@ -109,6 +172,7 @@ def fetch_volunteer_dataset(
     force_fetch: bool = False,
     timeout: int = 60,
     max_age_seconds: Optional[float] = None,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> Path:
     """Download volunteer dataset from GitHub repository or return cached path."""
     cache_path = Path(cache_path)
@@ -129,15 +193,21 @@ def fetch_volunteer_dataset(
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     logger.info("Downloading volunteer dataset from %s", VOLUNTEER_CSV_URL)
-    response = requests.get(VOLUNTEER_CSV_URL, timeout=timeout)
-    response.raise_for_status()
+    raw_bytes, _ = _download_payload(
+        VOLUNTEER_CSV_URL,
+        stage="volunteer_csv",
+        timeout=timeout,
+        headers=None,
+        progress_callback=progress_callback,
+    )
+    content_bytes = raw_bytes if raw_bytes is not None else b""
 
-    first_line = response.content.split(b"\n", 1)[0].decode("utf-8", errors="ignore")
+    first_line = content_bytes.split(b"\n", 1)[0].decode("utf-8", errors="ignore")
     if "region" not in first_line or "started_at" not in first_line:
         raise ValueError("Downloaded volunteer dataset does not have expected CSV headers.")
 
     temp_path = cache_path.parent / f".tmp_{cache_path.name}"
-    temp_path.write_bytes(response.content)
+    temp_path.write_bytes(content_bytes)
     temp_path.replace(cache_path)
 
     logger.info("Saved volunteer dataset to %s", cache_path)
@@ -150,16 +220,19 @@ def sync_datasets(
     force_fetch: bool = False,
     kyiv_max_age_seconds: Optional[float] = None,
     volunteer_max_age_seconds: Optional[float] = None,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> Tuple[Path, Path]:
     """Ensure both Kyiv Digital snapshot and volunteer neighbor CSV are available and synced."""
     snapshot_path = fetch_kyiv_digital_snapshot(
         snapshots_dir=snapshots_dir,
         force_fetch=force_fetch,
         max_age_seconds=kyiv_max_age_seconds,
+        progress_callback=progress_callback,
     )
     csv_path = fetch_volunteer_dataset(
         cache_path=volunteer_path,
         force_fetch=force_fetch,
         max_age_seconds=volunteer_max_age_seconds,
+        progress_callback=progress_callback,
     )
     return snapshot_path, csv_path

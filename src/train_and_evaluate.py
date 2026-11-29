@@ -21,6 +21,7 @@ import json
 import logging
 from pathlib import Path
 import sys
+import time
 from typing import Any, Dict, Optional
 
 # Ensure repository root is on sys.path
@@ -50,6 +51,7 @@ from sklearn.preprocessing import StandardScaler
 from src.data.fetcher import (
     DEFAULT_SNAPSHOTS_DIR,
     DEFAULT_VOLUNTEER_CSV,
+    ProgressCallback,
     parse_snapshot_timestamp,
     sync_datasets,
 )
@@ -151,6 +153,11 @@ def _prep_cont_lr_df(X: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     return df
 
 
+def _stage(msg: str) -> None:
+    """Write a clean training stage progress line to stderr."""
+    print(msg, file=sys.stderr, flush=True)
+
+
 def run_training(
     refresh: bool = False,
     latest: bool = False,
@@ -158,6 +165,8 @@ def run_training(
     snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
     volunteer_path: Path = DEFAULT_VOLUNTEER_CSV,
     reports_dir: Path = PROJECT_ROOT / "reports",
+    progress_callback: Optional[ProgressCallback] = None,
+    quiet: bool = False,
 ) -> Dict[str, Any]:
     """Run full data ingestion, feature extraction, training, evaluation, and plotting."""
     figures_dir = Path(reports_dir) / "figures"
@@ -167,11 +176,14 @@ def run_training(
     metrics_path = Path(reports_dir) / "metrics_test.json"
 
     # 1. Ingest & Sync Data
+    t_stage = time.perf_counter()
+    _stage("⏳ [1/4] Завантаження та синхронізація датасетів...")
     logger.info("Syncing datasets (refresh=%s)...", refresh)
     snapshot, neighbor_csv = sync_datasets(
         snapshots_dir=snapshots_dir,
         volunteer_path=volunteer_path,
         force_fetch=refresh,
+        progress_callback=progress_callback,
     )
     snap_ts = pd.Timestamp(parse_snapshot_timestamp(snapshot))
 
@@ -188,18 +200,23 @@ def run_training(
         snap_ts.isoformat(),
         len(neighbor_df),
     )
+    _stage(
+        f"✓ [1/4] Дані готові: {len(alerts_df)} тривог Києва, "
+        f"{len(neighbor_df)} стартів сусідів ({time.perf_counter() - t_stage:.1f}s)"
+    )
 
-    # 2. Build Grid & Targets
+    # 2. Build Grid & Targets + Causal Feature Matrix
+    t_stage = time.perf_counter()
     neighbor_max_ts = neighbor_df["started_at"].max()
     train_start, val_start, test_start, test_end = _resolve_split_boundaries(
         snap_ts, neighbor_max_ts=neighbor_max_ts, latest=latest, split_end=split_end
     )
     logger.info("Building hourly grid [%s to %s)...", train_start, test_end)
     grid = make_hourly_grid(train_start, test_end)
+    _stage(f"⏳ [2/4] Побудова каузальних фіч для {len(grid)} годин...")
     y_all = compute_target(grid, alerts_df, snapshot_time_utc=snap_ts)
     y_cont_all = compute_continuation_target(grid, alerts_df, snapshot_time_utc=snap_ts)
 
-    # 3. Build Feature Matrix
     logger.info("Extracting causal features for %d hourly steps...", len(grid))
     X_all = build_feature_matrix(grid, alerts_df, neighbor_df)
 
@@ -243,8 +260,14 @@ def run_training(
         len(X_test),
         y_test.mean() * 100,
     )
+    _stage(
+        f"✓ [2/4] Матрицю фіч побудовано ({X_all.shape[1]} фіч, "
+        f"{time.perf_counter() - t_stage:.1f}s)"
+    )
 
     # 5. Fit Models for [T, T+1h)
+    t_stage = time.perf_counter()
+    _stage("⏳ [3/4] Навчання та калібрування моделей (Baselines, Logistic, LightGBM + Continuation)...")
     models = {}
 
     logger.info("Fitting Climatology baseline...")
@@ -282,8 +305,11 @@ def run_training(
     joblib.dump(rclim, models_dir / "rolling_climatology_baseline.joblib")
     joblib.dump(pers, models_dir / "persistence_baseline.joblib")
     joblib.dump(lr, models_dir / "logistic_regression.joblib")
+    _stage(f"✓ [3/4] Моделі навчено та збережено ({time.perf_counter() - t_stage:.1f}s)")
 
     # 7. Evaluate on Test Split
+    t_stage = time.perf_counter()
+    _stage(f"⏳ [4/4] Оцінка на Test ({len(X_test)} год) та побудова графіків...")
     logger.info("Evaluating all models on Test split (%s to %s)...", test_start, test_end)
     test_preds = {name: m.predict_proba(X_test) for name, m in models.items()}
 
@@ -371,62 +397,66 @@ def run_training(
     }
 
     # 8. Print Terminal Summary Tables
-    print("\n" + "=" * 102)
-    print(
-        f"TEST EVALUATION REPORT ({test_start.strftime('%Y-%m-%d %H:%M')} to "
-        f"{test_end.strftime('%Y-%m-%d %H:%M')} UTC, {len(X_test)} HOURS)"
-    )
-    print("=" * 102)
+    if not quiet:
+        print("\n" + "=" * 102)
+        print(
+            f"TEST EVALUATION REPORT ({test_start.strftime('%Y-%m-%d %H:%M')} to "
+            f"{test_end.strftime('%Y-%m-%d %H:%M')} UTC, {len(X_test)} HOURS)"
+        )
+        print("=" * 102)
 
-    print(f"\n--- 1. OVERALL TEST METRICS [T, T+1h) (ALL {len(X_test)} HOURS) ---")
-    df_res_overall = pd.DataFrame(results_overall).T
-    print(
-        df_res_overall[
-            [
-                "brier_score",
-                "brier_skill_score",
-                "bss_vs_rolling_clim",
-                "roc_auc",
-                "pr_auc",
-                "log_loss",
-            ]
-        ].to_string()
-    )
+        print(f"\n--- 1. OVERALL TEST METRICS [T, T+1h) (ALL {len(X_test)} HOURS) ---")
+        df_res_overall = pd.DataFrame(results_overall).T
+        print(
+            df_res_overall[
+                [
+                    "brier_score",
+                    "brier_skill_score",
+                    "bss_vs_rolling_clim",
+                    "roc_auc",
+                    "pr_auc",
+                    "log_loss",
+                ]
+            ].to_string()
+        )
 
-    print(f"\n--- 2. SUBSET A: NEW ALERT ONSET (kyiv_is_active_at_T == 0) [N = {mask_inactive.sum()} hours] ---")
-    df_res_inactive = pd.DataFrame(results_inactive).T
-    print(
-        df_res_inactive[
-            [
-                "brier_score",
-                "brier_skill_score",
-                "bss_vs_rolling_clim",
-                "roc_auc",
-                "pr_auc",
-                "log_loss",
-                "positive_rate",
-            ]
-        ].to_string()
-    )
+        print(
+            f"\n--- 2. SUBSET A: NEW ALERT ONSET (kyiv_is_active_at_T == 0) "
+            f"[N = {mask_inactive.sum()} hours] ---"
+        )
+        df_res_inactive = pd.DataFrame(results_inactive).T
+        print(
+            df_res_inactive[
+                [
+                    "brier_score",
+                    "brier_skill_score",
+                    "bss_vs_rolling_clim",
+                    "roc_auc",
+                    "pr_auc",
+                    "log_loss",
+                    "positive_rate",
+                ]
+            ].to_string()
+        )
 
-    print(
-        f"\n--- 3. SUBSET B: ALERT CONTINUATION AT T+1h (kyiv_is_active_at_T == 1) "
-        f"[N = {mask_active.sum()} hours] ---"
-    )
-    df_res_cont = pd.DataFrame(results_continuation).T
-    print(
-        df_res_cont[
-            [
-                "brier_score",
-                "brier_skill_score",
-                "bss_vs_rolling_clim",
-                "roc_auc",
-                "pr_auc",
-                "log_loss",
-                "positive_rate",
-            ]
-        ].to_string()
-    )
+        print(
+            f"\n--- 3. SUBSET B: ALERT CONTINUATION AT T+1h (kyiv_is_active_at_T == 1) "
+            f"[N = {mask_active.sum()} hours] ---"
+        )
+        df_res_cont = pd.DataFrame(results_continuation).T
+        print(
+            df_res_cont[
+                [
+                    "brier_score",
+                    "brier_skill_score",
+                    "bss_vs_rolling_clim",
+                    "roc_auc",
+                    "pr_auc",
+                    "log_loss",
+                    "positive_rate",
+                ]
+            ].to_string()
+        )
 
     # Save metrics JSON & model metadata
     metrics_summary = {
@@ -583,17 +613,22 @@ def run_training(
     plt.savefig(fig4_path, dpi=200)
     plt.close()
 
-    print("\n" + "=" * 102)
-    print("SAVED ARTIFACTS AND FIGURES:")
-    print("=" * 102)
-    print(f"  - Metrics:      {metrics_path}")
-    print(f"  - Metadata:     {models_dir / 'metadata.json'}")
-    print(f"  - Onset Model:  {models_dir / 'lightgbm_calibrated.joblib'}")
-    print(f"  - Cont Model:   {models_dir / 'continuation_lightgbm.joblib'}")
-    print(f"  - Figure 1:     {fig1_path}")
-    print(f"  - Figure 2:     {fig2_path}")
-    print(f"  - Figure 3:     {fig3_path}")
-    print(f"  - Figure 4:     {fig4_path}")
+    _stage(
+        f"✓ [4/4] Готово! Метрики та 4 графіки збережено ({time.perf_counter() - t_stage:.1f}s)"
+    )
+
+    if not quiet:
+        print("\n" + "=" * 102)
+        print("SAVED ARTIFACTS AND FIGURES:")
+        print("=" * 102)
+        print(f"  - Metrics:      {metrics_path}")
+        print(f"  - Metadata:     {models_dir / 'metadata.json'}")
+        print(f"  - Onset Model:  {models_dir / 'lightgbm_calibrated.joblib'}")
+        print(f"  - Cont Model:   {models_dir / 'continuation_lightgbm.joblib'}")
+        print(f"  - Figure 1:     {fig1_path}")
+        print(f"  - Figure 2:     {fig2_path}")
+        print(f"  - Figure 3:     {fig3_path}")
+        print(f"  - Figure 4:     {fig4_path}")
 
     return metadata
 

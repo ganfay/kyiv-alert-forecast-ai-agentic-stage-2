@@ -263,3 +263,68 @@ def test_p1_pure_onset_separation_and_regime_calibration():
     probe.iloc[1, probe.columns.get_loc("kyiv_onset_rate_14d")] = 0.40
     p_probe = lgbm.predict_proba(probe)
     assert p_probe[1] > p_probe[0]
+
+
+def test_reset_cache_and_cli_reset(tmp_path: Path, capsys):
+    """reset_cache() and CLI `reset` must delete snapshots, volunteer CSV, and model artifacts."""
+    ws1 = tmp_path / "ws_service"
+    ws1.mkdir()
+    svc1 = _setup_fixture_workspace(ws1)
+    (svc1.models_dir / "metadata.json").write_text("{}", encoding="utf-8")
+
+    st_before = svc1.status(now_utc=datetime(2026, 11, 13, 3, 20, tzinfo=timezone.utc))
+    assert st_before.snapshot_exists is True
+    assert st_before.volunteer_exists is True
+    assert st_before.models_ready is True
+
+    counts = svc1.reset_cache()
+    assert counts == {"snapshots_removed": 1, "volunteer_removed": 1, "models_removed": 6}
+    assert list(svc1.snapshots_dir.glob("stats_*.html")) == []
+    assert not svc1.volunteer_path.exists()
+    assert list(svc1.models_dir.glob("*.joblib")) == []
+    assert not (svc1.models_dir / "metadata.json").exists()
+
+    ws2 = tmp_path / "ws_cli"
+    ws2.mkdir()
+    svc2 = _setup_fixture_workspace(ws2)
+    (svc2.models_dir / "metadata.json").write_text("{}", encoding="utf-8")
+
+    rc = cli_main(["reset", "--no-color"], service=svc2)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Кеш очищено" in out
+
+    rc = cli_main(["status", "--json"], service=svc2)
+    assert rc == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    assert status_payload["snapshot_exists"] is False
+    assert status_payload["volunteer_exists"] is False
+    assert status_payload["models_ready"] is False
+
+
+def test_cli_cold_start_auto_bootstrap(tmp_path: Path, monkeypatch, capsys):
+    """When models are missing and not --offline, CLI predict auto-bootstraps before forecasting."""
+    svc = AlertForecastService(
+        snapshots_dir=tmp_path / "snapshots",
+        volunteer_path=tmp_path / "volunteer.csv",
+        models_dir=tmp_path / "models",
+        metrics_path=tmp_path / "metrics_test.json",
+    )
+    called: dict = {}
+
+    def fake_run_training(**kwargs):
+        called.update(kwargs)
+        bootstrapped = _setup_fixture_workspace(tmp_path)
+        assert bootstrapped.models_dir == svc.models_dir
+        return {}
+
+    monkeypatch.setattr("src.cli.run_training", fake_run_training)
+
+    rc = cli_main(["-t", "2026-11-13 03:05:00Z", "--json"], service=svc)
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "Перший запуск з нуля" in captured.err
+    assert called["quiet"] is True
+    assert callable(called["progress_callback"])
+    payload = json.loads(captured.out)
+    assert payload["kyiv_status_at_T"]["is_active"] is True

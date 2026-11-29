@@ -6,11 +6,14 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import List, Optional
+import time
+from typing import Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.data.fetcher import ProgressCallback
 
 from src.service import (
     AlertForecastService,
@@ -287,6 +290,53 @@ def render_history(hist: dict, pal: _Palette) -> str:
     return "\n".join(lines)
 
 
+def _make_stderr_progress(pal: _Palette) -> ProgressCallback:
+    """Create a throttled stderr progress renderer for streaming dataset downloads."""
+    stage_labels = {
+        "kyiv_digital": "Kyiv Digital HTML",
+        "volunteer_csv": "eTryvoga CSV",
+    }
+    last_draw: Dict[str, float] = {}
+
+    def _callback(stage: str, downloaded: int, total: Optional[int], done: bool) -> None:
+        label = stage_labels.get(stage, stage)
+        mb_done = downloaded / (1024 * 1024)
+        is_tty = sys.stderr.isatty()
+        now = time.monotonic()
+
+        if not done:
+            if not is_tty:
+                return
+            if downloaded > 0 and now - last_draw.get(stage, 0.0) < 0.08:
+                return
+            last_draw[stage] = now
+            if total and total > 0 and downloaded <= total:
+                pct = min(100.0, 100.0 * downloaded / total)
+                mb_total = total / (1024 * 1024)
+                filled = int(20 * pct / 100.0)
+                bar = "█" * filled + "░" * (20 - filled)
+                msg = f"\r  ↓ {label}: [{bar}] {pct:5.1f}% ({mb_done:.2f}/{mb_total:.2f} МБ)"
+            else:
+                msg = f"\r  ↓ {label}: {mb_done:.2f} МБ..."
+            sys.stderr.write(msg)
+            sys.stderr.flush()
+            return
+
+        if total and total > 0 and downloaded <= total:
+            mb_total = total / (1024 * 1024)
+            raw_done = f"  ✓ {label}: завантажено {mb_total:.2f} МБ"
+        else:
+            raw_done = f"  ✓ {label}: завантажено {mb_done:.2f} МБ"
+        done_msg = pal.green(raw_done) if (pal.enabled and is_tty) else raw_done
+        if is_tty:
+            sys.stderr.write(f"\r{done_msg:<72}\n")
+        else:
+            sys.stderr.write(f"{done_msg}\n")
+        sys.stderr.flush()
+
+    return _callback
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors.")
@@ -298,19 +348,20 @@ def _build_parser() -> argparse.ArgumentParser:
         parents=[common],
         description=(
             "Kyiv Air Alert Forecast [T, T+1h) — каузальний прогноз повітряної тривоги в Києві.\n"
-            "Без підкоманди автоматично запускається `predict`."
+            "Без підкоманди автоматично запускається `predict` (при першому запуску дані й моделі підтягуються самі)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Приклади використання:\n"
-            "  ./kyiv-forecast                          Прогноз на зараз (автоматичне оновлення)\n"
+            "  ./kyiv-forecast                          Прогноз на зараз (автозапуск з нуля або з кешу)\n"
             "  ./kyiv-forecast -t '18:30'               Прогноз на сьогодні 18:30 за Києвом\n"
             "  ./kyiv-forecast -t '-2h' --offline       Офлайн-прогноз 2 години тому з кешу\n"
             "  ./kyiv-forecast -t '2026-10-12 18:00' --json\n"
             "  ./kyiv-forecast status                   Стан локального кешу та моделей\n"
             "  ./kyiv-forecast sync -f                  Примусово оновити обидва датасети\n"
             "  ./kyiv-forecast history -n 10            Останні 10 тривог у Києві та сусідах\n"
-            "  ./kyiv-forecast train [--latest]         Навчання моделей і генерація звітів"
+            "  ./kyiv-forecast train [--latest]         Навчання моделей і генерація звітів\n"
+            "  ./kyiv-forecast reset                    Очистити кеш даних і моделі (старт з нуля)"
         ),
     )
 
@@ -418,11 +469,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Власна UTC-межа кінця Test спліту (наприклад '2026-10-12 14:00:00').",
     )
 
+    # reset
+    p_reset = subparsers.add_parser(
+        "reset",
+        parents=[common],
+        help="Видалити локальний кеш даних і навчені моделі (чистий старт з нуля).",
+    )
+    p_reset.add_argument("--json", action="store_true", help="Вивести результат у форматі JSON.")
+
     return parser
 
 
 def _normalize_argv(argv: List[str]) -> List[str]:
-    known_cmds = {"predict", "status", "sync", "history", "train"}
+    known_cmds = {"predict", "status", "sync", "history", "train", "reset"}
     value_flags = {"-t", "--timestamp", "--model-path", "--split-end", "-n", "--limit"}
     if not argv:
         return ["predict"]
@@ -454,7 +513,7 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
     args = parser.parse_args(norm_argv)
 
     cmd = args.command or "predict"
-    log_level = logging.INFO if (args.verbose or cmd == "train") else logging.WARNING
+    log_level = logging.INFO if args.verbose else logging.WARNING
     logging.basicConfig(
         level=log_level,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -472,10 +531,32 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
 
     try:
         if cmd == "predict":
+            progress_cb = _make_stderr_progress(pal)
+            bootstrapped = False
+            if (
+                not args.offline
+                and args.model_path is None
+                and not (svc.models_dir / "lightgbm_calibrated.joblib").exists()
+            ):
+                print(
+                    "⚡ Перший запуск з нуля: завантажую свіжі дані та навчаю моделі...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                run_training(
+                    refresh=args.force_refresh,
+                    snapshots_dir=svc.snapshots_dir,
+                    volunteer_path=svc.volunteer_path,
+                    reports_dir=svc.models_dir.parent,
+                    progress_callback=progress_cb,
+                    quiet=True,
+                )
+                bootstrapped = True
+
             res = svc.predict(
                 timestamp=args.timestamp,
                 auto_refresh=not args.offline,
-                force_refresh=args.force_refresh,
+                force_refresh=False if bootstrapped else args.force_refresh,
                 offline=args.offline,
                 model_path=args.model_path,
             )
@@ -494,8 +575,8 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
             return 0
 
         if cmd == "sync":
-            print("⏳ Синхронізація Kyiv Digital та eTryvoga...", file=sys.stderr)
-            st = svc.sync(force=args.force)
+            print("⏳ Синхронізація Kyiv Digital та eTryvoga...", file=sys.stderr, flush=True)
+            st = svc.sync(force=args.force, progress_callback=_make_stderr_progress(pal))
             if args.json:
                 print(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
             else:
@@ -511,7 +592,28 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
             return 0
 
         if cmd == "train":
-            run_training(refresh=args.refresh, latest=args.latest, split_end=args.split_end)
+            run_training(
+                refresh=args.refresh,
+                latest=args.latest,
+                split_end=args.split_end,
+                snapshots_dir=svc.snapshots_dir,
+                volunteer_path=svc.volunteer_path,
+                reports_dir=svc.models_dir.parent,
+                progress_callback=_make_stderr_progress(pal),
+            )
+            return 0
+
+        if cmd == "reset":
+            removed = svc.reset_cache()
+            if args.json:
+                print(json.dumps(removed, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"🧹 Кеш очищено (знімків: {removed['snapshots_removed']}, "
+                    f"CSV сусідів: {removed['volunteer_removed']}, "
+                    f"артефактів моделей: {removed['models_removed']}).\n"
+                    "💡 Запустіть `./kyiv-forecast` для завантаження даних та навчання з нуля."
+                )
             return 0
 
         parser.print_help()
