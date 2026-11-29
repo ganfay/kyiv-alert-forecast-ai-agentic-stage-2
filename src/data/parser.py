@@ -257,3 +257,42 @@ def parse_volunteer_neighbor_starts(
     df = df[["region", "started_at"]].dropna(subset=["started_at"])
     df = df.sort_values("started_at").reset_index(drop=True)
     return df
+
+
+def parse_volunteer_neighbor_alerts(
+    csv_source: Union[str, Path, pd.DataFrame],
+    regions: List[str] = NEIGHBOR_REGIONS,
+) -> pd.DataFrame:
+    """Parse volunteer dataset with verified non-naive end times for neighbor regions.
+
+    Masks synthetic +30m ``finished_at`` values to NaT whenever ``naive == True``
+    so fabricated durations never pollute active-state inspection.
+    Returns columns: ``region``, ``started_at``, ``finished_at``, ``naive``.
+    """
+    cols_keep = {"region", "started_at", "finished_at", "naive"}
+    if isinstance(csv_source, pd.DataFrame):
+        df = csv_source.copy()
+    else:
+        df = pd.read_csv(csv_source, usecols=lambda c: c in cols_keep)
+
+    if "finished_at" not in df.columns:
+        df["finished_at"] = pd.NaT
+    if "naive" not in df.columns:
+        df["naive"] = True
+
+    df = df[df["region"].isin(regions)].copy()
+    if df.empty:
+        empty = pd.DataFrame(columns=["region", "started_at", "finished_at", "naive"])
+        empty["started_at"] = pd.to_datetime(empty["started_at"], utc=True).dt.as_unit("ns")
+        empty["finished_at"] = pd.to_datetime(empty["finished_at"], utc=True).dt.as_unit("ns")
+        empty["naive"] = empty["naive"].astype(bool)
+        return empty
+
+    df["started_at"] = pd.to_datetime(df["started_at"], utc=True).dt.as_unit("ns")
+    df["finished_at"] = pd.to_datetime(df["finished_at"], utc=True).dt.as_unit("ns")
+    df["naive"] = df["naive"].fillna(True).astype(bool)
+    df.loc[df["naive"], "finished_at"] = pd.NaT
+
+    df = df[["region", "started_at", "finished_at", "naive"]].dropna(subset=["started_at"])
+    df = df.sort_values("started_at").reset_index(drop=True)
+    return df

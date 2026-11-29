@@ -10,6 +10,8 @@ import zoneinfo
 import numpy as np
 import pandas as pd
 
+from src.data.parser import NEIGHBOR_REGIONS
+
 KYIV_TZ = zoneinfo.ZoneInfo("Europe/Kyiv")
 UTC_TZ = timezone.utc
 CAP_HOURS_SINCE_EVENT = 720.0  # 30 days cap for elapsed hours when no event yet
@@ -19,6 +21,13 @@ EAST_CORRIDOR_REGIONS = (
     "Сумська область",
     "Полтавська область",
 )
+WEST_SOUTH_REGIONS = (
+    "Черкаська область",
+    "Житомирська область",
+)
+ONSET_PRIOR_WINDOW_HOURS = 336  # 14 days
+ONSET_PRIOR_SMOOTH_HOURS = 24.0
+ONSET_PRIOR_DEFAULT = 0.058
 
 _NS_PER_MIN = 60_000_000_000.0
 _NS_PER_HOUR = 3_600_000_000_000
@@ -48,6 +57,11 @@ FEATURE_COLUMNS = [
     "kyiv_duration_decay_48h",
     "east_corridor_decay_12h",
     "kyiv_last_alert_dur_decay",
+    "kyiv_oblast_hours_since_last_start",
+    "east_corridor_hours_since_last_start",
+    "west_south_starts_last_3h",
+    "neighbor_distinct_regions_3h",
+    "kyiv_onset_rate_14d",
 ]
 
 
@@ -74,6 +88,21 @@ def _series_to_utc_ns(series: pd.Series, fill_nat: pd.Timestamp = None) -> np.nd
     if fill_nat is not None:
         dt = dt.fillna(fill_nat)
     return pd.DatetimeIndex(dt).as_unit("ns").asi8
+
+
+def _hours_since_last_event(events_ns: np.ndarray, grid_ns: np.ndarray) -> np.ndarray:
+    """Vectorized elapsed hours (capped at CAP_HOURS_SINCE_EVENT) since most recent event <= T."""
+    out = np.full(len(grid_ns), CAP_HOURS_SINCE_EVENT, dtype=float)
+    if len(events_ns) == 0 or len(grid_ns) == 0:
+        return out
+    idx = np.searchsorted(events_ns, grid_ns, side="right")
+    has_ev = idx > 0
+    if np.any(has_ev):
+        out[has_ev] = np.minimum(
+            CAP_HOURS_SINCE_EVENT,
+            (grid_ns[has_ev] - events_ns[idx[has_ev] - 1]) / float(_NS_PER_HOUR),
+        )
+    return out
 
 
 def _merge_alert_intervals(
@@ -133,6 +162,79 @@ def _cumulative_alert_minutes(
     return out
 
 
+def _compute_onset_rate_14d_for_points(
+    grid_ns: np.ndarray,
+    m_starts: np.ndarray,
+    m_ends: np.ndarray,
+    prefix_before: np.ndarray,
+) -> np.ndarray:
+    """Compute causal smoothed 14-day onset rate across retrospective 1h slots <= T."""
+    n_points = len(grid_ns)
+    if n_points == 0:
+        return np.array([], dtype=np.float64)
+
+    if len(m_starts) == 0:
+        empty_val = (ONSET_PRIOR_SMOOTH_HOURS * ONSET_PRIOR_DEFAULT) / (
+            ONSET_PRIOR_WINDOW_HOURS + ONSET_PRIOR_SMOOTH_HOURS
+        )
+        return np.full(n_points, empty_val, dtype=np.float64)
+
+    # Fast O(N) raster path when grid is a uniform 1-hour series
+    if n_points > 1 and np.all(np.diff(grid_ns) == _NS_PER_HOUR):
+        ext_len = n_points + ONSET_PRIOR_WINDOW_HOURS
+        ext_ns = (
+            grid_ns[0]
+            - ONSET_PRIOR_WINDOW_HOURS * _NS_PER_HOUR
+            + np.arange(ext_len, dtype=np.int64) * _NS_PER_HOUR
+        )
+        cum_ext = _cumulative_alert_minutes(ext_ns, m_starts, m_ends, prefix_before)
+        slot_starts = ext_ns[:-1]
+        slot_mins = cum_ext[1:] - cum_ext[:-1]
+
+        idx = np.searchsorted(m_starts, slot_starts, side="right") - 1
+        inactive = np.ones(len(slot_starts), dtype=np.float64)
+        valid = idx >= 0
+        if np.any(valid):
+            inactive[valid] = (m_ends[idx[valid]] <= slot_starts[valid]).astype(np.float64)
+        hit = inactive * (slot_mins > 0.0).astype(np.float64)
+
+        cs_inact = np.concatenate([[0.0], np.cumsum(inactive)])
+        cs_hit = np.concatenate([[0.0], np.cumsum(hit)])
+        w = ONSET_PRIOR_WINDOW_HOURS
+        inact_sum = cs_inact[w : w + n_points] - cs_inact[:n_points]
+        hit_sum = cs_hit[w : w + n_points] - cs_hit[:n_points]
+        return (hit_sum + ONSET_PRIOR_SMOOTH_HOURS * ONSET_PRIOR_DEFAULT) / (
+            inact_sum + ONSET_PRIOR_SMOOTH_HOURS
+        )
+
+    # General exact path for single timestamps or arbitrary irregular grids
+    offsets = np.arange(0, ONSET_PRIOR_WINDOW_HOURS + 1, dtype=np.int64) * _NS_PER_HOUR
+    pts = grid_ns[:, None] - offsets[None, :]
+    cum_pts = _cumulative_alert_minutes(pts.ravel(), m_starts, m_ends, prefix_before).reshape(
+        n_points, ONSET_PRIOR_WINDOW_HOURS + 1
+    )
+    slot_mins = cum_pts[:, :-1] - cum_pts[:, 1:]
+    slot_starts = pts[:, 1:]
+
+    idx = (
+        np.searchsorted(m_starts, slot_starts.ravel(), side="right").reshape(
+            n_points, ONSET_PRIOR_WINDOW_HOURS
+        )
+        - 1
+    )
+    inactive = np.ones_like(slot_mins)
+    valid = idx >= 0
+    if np.any(valid):
+        inactive[valid] = (m_ends[idx[valid]] <= slot_starts[valid]).astype(np.float64)
+    hit = inactive * (slot_mins > 0.0).astype(np.float64)
+
+    inact_sum = inactive.sum(axis=1)
+    hit_sum = hit.sum(axis=1)
+    return (hit_sum + ONSET_PRIOR_SMOOTH_HOURS * ONSET_PRIOR_DEFAULT) / (
+        inact_sum + ONSET_PRIOR_SMOOTH_HOURS
+    )
+
+
 def extract_single_timestamp_features(
     t: pd.Timestamp,
     kyiv_alerts: pd.DataFrame,
@@ -149,6 +251,7 @@ def extract_single_timestamp_features(
     """
     t_utc = _ensure_utc(t)
     t_ns = int(t_utc.as_unit("ns").value)
+    t_arr = np.array([t_ns], dtype=np.int64)
 
     is_active = 0.0
     active_duration_min = 0.0
@@ -162,6 +265,14 @@ def extract_single_timestamp_features(
     min_12h = 0.0
     min_24h = 0.0
     kyiv_duration_decay_48h = 0.0
+    kyiv_onset_rate_14d = float(
+        _compute_onset_rate_14d_for_points(
+            t_arr,
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.float64),
+        )[0]
+    )
 
     if not kyiv_alerts.empty:
         starts_utc = pd.to_datetime(kyiv_alerts["started_at"], utc=True)
@@ -172,17 +283,15 @@ def extract_single_timestamp_features(
             known_alerts = known_alerts.sort_values("started_at").reset_index(drop=True)
 
             k_starts_ns = _series_to_utc_ns(known_alerts["started_at"])
-            last_start_ns = int(k_starts_ns[-1])
-            hours_since_start = min(
-                CAP_HOURS_SINCE_EVENT,
-                (t_ns - last_start_ns) / float(_NS_PER_HOUR),
-            )
+            hours_since_start = float(_hours_since_last_event(k_starts_ns, t_arr)[0])
 
             closed_alerts = known_alerts[known_alerts["finished_at"] <= t_utc]
             if not closed_alerts.empty:
                 closed_sorted = closed_alerts.sort_values(["finished_at", "started_at"])
                 last_closed_row = closed_sorted.iloc[-1]
-                last_end_ns = int(pd.Timestamp(last_closed_row["finished_at"]).tz_convert("UTC").as_unit("ns").value)
+                last_end_ns = int(
+                    pd.Timestamp(last_closed_row["finished_at"]).tz_convert("UTC").as_unit("ns").value
+                )
                 last_closed_start_ns = int(
                     pd.Timestamp(last_closed_row["started_at"]).tz_convert("UTC").as_unit("ns").value
                 )
@@ -215,6 +324,9 @@ def extract_single_timestamp_features(
             min_12h = float(bins_48[:12].sum())
             min_24h = float(bins_48[:24].sum())
             kyiv_duration_decay_48h = float(np.dot(bins_48, _exp_decay_weights(48, 12.0)))
+            kyiv_onset_rate_14d = float(
+                _compute_onset_rate_14d_for_points(t_arr, ms, me, prefix_before)[0]
+            )
 
     # Post-all-clear echo: 0.0 while an alert is active so stale closed raids do not bleed through
     if is_active == 0.0 and last_closed_dur_min > 0.0:
@@ -231,17 +343,19 @@ def extract_single_timestamp_features(
     kyiv_obl_starts_3h = 0.0
     neighbor_hours_since_start = CAP_HOURS_SINCE_EVENT
     east_corridor_decay_12h = 0.0
+    kyiv_obl_hours_since_start = CAP_HOURS_SINCE_EVENT
+    east_corridor_hours_since_start = CAP_HOURS_SINCE_EVENT
+    west_south_starts_3h = 0.0
+    neighbor_distinct_3h = 0.0
 
     if not neighbor_starts.empty:
         n_starts_utc = pd.to_datetime(neighbor_starts["started_at"], utc=True)
         known_neighbors = neighbor_starts[n_starts_utc <= t_utc].copy()
         if not known_neighbors.empty:
+            known_neighbors["started_at"] = pd.to_datetime(known_neighbors["started_at"], utc=True)
+            known_neighbors = known_neighbors.sort_values("started_at").reset_index(drop=True)
             kn_ns = _series_to_utc_ns(known_neighbors["started_at"])
-            last_neigh_ns = int(kn_ns.max())
-            neighbor_hours_since_start = min(
-                CAP_HOURS_SINCE_EVENT,
-                (t_ns - last_neigh_ns) / float(_NS_PER_HOUR),
-            )
+            neighbor_hours_since_start = float(_hours_since_last_event(kn_ns, t_arr)[0])
 
             # Strict half-open windows [T - W, T) matching build_feature_matrix
             mask_1h = (kn_ns >= t_ns - _NS_PER_HOUR) & (kn_ns < t_ns)
@@ -252,15 +366,27 @@ def extract_single_timestamp_features(
             neighbor_starts_3h = float(np.sum(mask_3h))
             neighbor_starts_6h = float(np.sum(mask_6h))
 
-            is_kyiv_obl = (known_neighbors["region"] == "Київська область").to_numpy()
+            reg_series = known_neighbors["region"]
+            is_kyiv_obl = (reg_series == "Київська область").to_numpy()
             kyiv_obl_starts_1h = float(np.sum(mask_1h & is_kyiv_obl))
             kyiv_obl_starts_3h = float(np.sum(mask_3h & is_kyiv_obl))
+            if np.any(is_kyiv_obl):
+                kyiv_obl_hours_since_start = float(_hours_since_last_event(kn_ns[is_kyiv_obl], t_arr)[0])
 
-            is_east = known_neighbors["region"].isin(EAST_CORRIDOR_REGIONS).to_numpy()
+            is_east = reg_series.isin(EAST_CORRIDOR_REGIONS).to_numpy()
+            if np.any(is_east):
+                east_corridor_hours_since_start = float(_hours_since_last_event(kn_ns[is_east], t_arr)[0])
             mask_east_12h = is_east & (kn_ns >= t_ns - 12 * _NS_PER_HOUR) & (kn_ns < t_ns)
             if np.any(mask_east_12h):
                 dt_hours = (t_ns - kn_ns[mask_east_12h]) / float(_NS_PER_HOUR)
                 east_corridor_decay_12h = float(np.sum(np.power(0.5, dt_hours / 3.0)))
+
+            is_west_south = reg_series.isin(WEST_SOUTH_REGIONS).to_numpy()
+            west_south_starts_3h = float(np.sum(mask_3h & is_west_south))
+
+            is_known_region = reg_series.isin(NEIGHBOR_REGIONS).to_numpy()
+            if np.any(mask_3h & is_known_region):
+                neighbor_distinct_3h = float(reg_series[mask_3h & is_known_region].nunique())
 
     # Kyiv local time features
     t_kyiv = t_utc.astimezone(KYIV_TZ)
@@ -293,6 +419,11 @@ def extract_single_timestamp_features(
         "kyiv_duration_decay_48h": float(kyiv_duration_decay_48h),
         "east_corridor_decay_12h": float(east_corridor_decay_12h),
         "kyiv_last_alert_dur_decay": float(kyiv_last_alert_dur_decay),
+        "kyiv_oblast_hours_since_last_start": float(kyiv_obl_hours_since_start),
+        "east_corridor_hours_since_last_start": float(east_corridor_hours_since_start),
+        "west_south_starts_last_3h": float(west_south_starts_3h),
+        "neighbor_distinct_regions_3h": float(neighbor_distinct_3h),
+        "kyiv_onset_rate_14d": float(kyiv_onset_rate_14d),
     }
 
 
@@ -326,6 +457,12 @@ def build_feature_matrix(
     lag_12h = np.zeros(n_points, dtype=float)
     lag_24h = np.zeros(n_points, dtype=float)
     kyiv_dur_decay_48h = np.zeros(n_points, dtype=float)
+    kyiv_onset_rate_14d = _compute_onset_rate_14d_for_points(
+        grid_ns,
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.int64),
+        np.array([], dtype=np.float64),
+    )
 
     if not kyiv_alerts.empty:
         alerts_sorted = kyiv_alerts.copy()
@@ -349,17 +486,13 @@ def build_feature_matrix(
         lag_12h = bins_48[:, :12].sum(axis=1)
         lag_24h = bins_48[:, :24].sum(axis=1)
         kyiv_dur_decay_48h = bins_48 @ _exp_decay_weights(48, 12.0)
+        kyiv_onset_rate_14d = _compute_onset_rate_14d_for_points(grid_ns, ms, me, prefix_before)
 
         # Instantaneous state at T (vectorized)
+        hours_since_start_arr = _hours_since_last_event(a_starts_ns, grid_ns)
         idx_s = np.searchsorted(a_starts_ns, grid_ns, side="right")
         has_start = idx_s > 0
         if np.any(has_start):
-            last_s_ns = a_starts_ns[idx_s[has_start] - 1]
-            hours_since_start_arr[has_start] = np.minimum(
-                CAP_HOURS_SINCE_EVENT,
-                (grid_ns[has_start] - last_s_ns) / float(_NS_PER_HOUR),
-            )
-
             prefix_max_end = np.maximum.accumulate(a_ends_ns_filled)
             active_mask = np.zeros(n_points, dtype=bool)
             active_mask[has_start] = prefix_max_end[idx_s[has_start] - 1] > grid_ns[has_start]
@@ -369,7 +502,6 @@ def build_feature_matrix(
                 cand_idx = idx_s[active_indices] - 1
                 direct_ok = a_ends_ns_filled[cand_idx] > grid_ns[active_indices]
 
-                # Fast path: last started alert is the active one (holds for all non-overlapping alerts)
                 if np.all(direct_ok):
                     active_start_ns = a_starts_ns[cand_idx]
                 else:
@@ -396,14 +528,10 @@ def build_feature_matrix(
             closed_starts_ns = _series_to_utc_ns(closed_df["started_at"])
             closed_durs_min = (closed_ends_ns - closed_starts_ns) / _NS_PER_MIN
 
+            hours_since_end_arr = _hours_since_last_event(closed_ends_ns, grid_ns)
             idx_e = np.searchsorted(closed_ends_ns, grid_ns, side="right")
             has_end = idx_e > 0
             if np.any(has_end):
-                last_e_ns = closed_ends_ns[idx_e[has_end] - 1]
-                hours_since_end_arr[has_end] = np.minimum(
-                    CAP_HOURS_SINCE_EVENT,
-                    (grid_ns[has_end] - last_e_ns) / float(_NS_PER_HOUR),
-                )
                 last_closed_dur_arr[has_end] = closed_durs_min[idx_e[has_end] - 1]
 
     inactive_echo_mask = (is_active_arr == 0.0) & (last_closed_dur_arr > 0.0)
@@ -422,6 +550,10 @@ def build_feature_matrix(
     obl_3h = np.zeros(n_points, dtype=float)
     hours_since_neigh_arr = np.full(n_points, CAP_HOURS_SINCE_EVENT, dtype=float)
     east_decay_12h = np.zeros(n_points, dtype=float)
+    obl_hours_since_arr = np.full(n_points, CAP_HOURS_SINCE_EVENT, dtype=float)
+    east_hours_since_arr = np.full(n_points, CAP_HOURS_SINCE_EVENT, dtype=float)
+    west_south_3h = np.zeros(n_points, dtype=float)
+    distinct_regions_3h = np.zeros(n_points, dtype=float)
 
     if not neighbor_starts.empty:
         n_df = neighbor_starts.copy()
@@ -430,13 +562,7 @@ def build_feature_matrix(
 
         if not n_df.empty:
             n_starts_ns = _series_to_utc_ns(n_df["started_at"])
-            idx_n_le = np.searchsorted(n_starts_ns, grid_ns, side="right")
-            has_n = idx_n_le > 0
-            if np.any(has_n):
-                hours_since_neigh_arr[has_n] = np.minimum(
-                    CAP_HOURS_SINCE_EVENT,
-                    (grid_ns[has_n] - n_starts_ns[idx_n_le[has_n] - 1]) / float(_NS_PER_HOUR),
-                )
+            hours_since_neigh_arr = _hours_since_last_event(n_starts_ns, grid_ns)
 
             hi_all = np.searchsorted(n_starts_ns, grid_ns, side="left")
             neigh_1h = (hi_all - np.searchsorted(n_starts_ns, grid_ns - _NS_PER_HOUR, side="left")).astype(float)
@@ -445,18 +571,35 @@ def build_feature_matrix(
 
             obl_ns = n_starts_ns[(n_df["region"] == "Київська область").to_numpy()]
             if len(obl_ns) > 0:
+                obl_hours_since_arr = _hours_since_last_event(obl_ns, grid_ns)
                 hi_obl = np.searchsorted(obl_ns, grid_ns, side="left")
                 obl_1h = (hi_obl - np.searchsorted(obl_ns, grid_ns - _NS_PER_HOUR, side="left")).astype(float)
                 obl_3h = (hi_obl - np.searchsorted(obl_ns, grid_ns - 3 * _NS_PER_HOUR, side="left")).astype(float)
 
             east_ns = n_starts_ns[n_df["region"].isin(EAST_CORRIDOR_REGIONS).to_numpy()]
             if len(east_ns) > 0:
+                east_hours_since_arr = _hours_since_last_event(east_ns, grid_ns)
                 lo_east = np.searchsorted(east_ns, grid_ns - 12 * _NS_PER_HOUR, side="left")
                 hi_east = np.searchsorted(east_ns, grid_ns, side="left")
                 active_east = np.flatnonzero(hi_east > lo_east)
                 for gi in active_east:
                     dt_hours = (grid_ns[gi] - east_ns[lo_east[gi] : hi_east[gi]]) / float(_NS_PER_HOUR)
                     east_decay_12h[gi] = float(np.sum(np.power(0.5, dt_hours / 3.0)))
+
+            ws_ns = n_starts_ns[n_df["region"].isin(WEST_SOUTH_REGIONS).to_numpy()]
+            if len(ws_ns) > 0:
+                hi_ws = np.searchsorted(ws_ns, grid_ns, side="left")
+                west_south_3h = (
+                    hi_ws - np.searchsorted(ws_ns, grid_ns - 3 * _NS_PER_HOUR, side="left")
+                ).astype(float)
+
+            for reg_name in NEIGHBOR_REGIONS:
+                rs = n_starts_ns[(n_df["region"] == reg_name).to_numpy()]
+                if len(rs) > 0:
+                    c = np.searchsorted(rs, grid_ns, side="left") - np.searchsorted(
+                        rs, grid_ns - 3 * _NS_PER_HOUR, side="left"
+                    )
+                    distinct_regions_3h += (c > 0).astype(float)
 
     # 3. Kyiv local calendar features
     grid_kyiv = grid_utc.tz_convert(KYIV_TZ)
@@ -496,6 +639,11 @@ def build_feature_matrix(
             "kyiv_duration_decay_48h": kyiv_dur_decay_48h,
             "east_corridor_decay_12h": east_decay_12h,
             "kyiv_last_alert_dur_decay": last_alert_dur_decay_arr,
+            "kyiv_oblast_hours_since_last_start": obl_hours_since_arr,
+            "east_corridor_hours_since_last_start": east_hours_since_arr,
+            "west_south_starts_last_3h": west_south_3h,
+            "neighbor_distinct_regions_3h": distinct_regions_3h,
+            "kyiv_onset_rate_14d": kyiv_onset_rate_14d,
         },
         index=grid,
     )

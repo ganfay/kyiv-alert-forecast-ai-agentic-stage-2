@@ -6,6 +6,8 @@ import pytest
 
 from src.data.grid import compute_target, make_hourly_grid
 from src.features.builder import (
+    CAP_HOURS_SINCE_EVENT,
+    FEATURE_COLUMNS,
     MAX_DECAY_ALERT_DUR_MIN,
     build_feature_matrix,
     extract_single_timestamp_features,
@@ -416,3 +418,33 @@ def test_p0_4b_arbitrary_minute_and_irregular_grid_single_equals_matrix():
         single = extract_single_timestamp_features(t, alerts, neigh)
         for col in single:
             assert mat.loc[t, col] == pytest.approx(single[col], abs=1e-11)
+
+
+def test_p1_28_features_spatial_and_onset_rate_14d_uniform_vs_single(sample_data):
+    """Verify all 28 features, fast uniform 1h onset rate parity, and spatial corridor counts."""
+    kyiv_alerts, neighbor_starts = sample_data
+    grid = make_hourly_grid(
+        pd.Timestamp("2026-08-01 00:00:00", tz="UTC"),
+        pd.Timestamp("2026-08-02 18:00:00", tz="UTC"),
+    )
+    mat = build_feature_matrix(grid, kyiv_alerts, neighbor_starts)
+    assert len(FEATURE_COLUMNS) == 28
+    assert list(mat.columns) == FEATURE_COLUMNS
+
+    # Uniform fast path must match general single extractor on every single hour
+    for t in grid:
+        single = extract_single_timestamp_features(t, kyiv_alerts, neighbor_starts)
+        assert mat.loc[t, "kyiv_onset_rate_14d"] == pytest.approx(
+            single["kyiv_onset_rate_14d"], abs=1e-13
+        )
+
+    # Check spatial features at 2026-08-01 15:00 (neighbor starts: 09:30 Kyiv obl, 14:15 Chernihiv)
+    t_chk = pd.Timestamp("2026-08-01 15:00:00", tz="UTC")
+    assert mat.loc[t_chk, "kyiv_oblast_hours_since_last_start"] == pytest.approx(5.5)
+    assert mat.loc[t_chk, "east_corridor_hours_since_last_start"] == pytest.approx(0.75)
+    assert mat.loc[t_chk, "west_south_starts_last_3h"] == 0.0
+    assert mat.loc[t_chk, "neighbor_distinct_regions_3h"] == 1.0
+
+    # When no East event yet -> capped at CAP_HOURS_SINCE_EVENT
+    t_early = pd.Timestamp("2026-08-01 10:00:00", tz="UTC")
+    assert mat.loc[t_early, "east_corridor_hours_since_last_start"] == CAP_HOURS_SINCE_EVENT

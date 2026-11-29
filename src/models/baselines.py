@@ -1,11 +1,22 @@
 """Baseline models for Kyiv air alert probability forecasting."""
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+from src.models.lgbm import RegimeAwareCalibrator
+
+_LR_EXCLUDED_COLS = {
+    "kyiv_is_active_at_T",
+    "kyiv_active_duration_min_at_T",
+    "kyiv_onset_rate_14d",
+    "hour_of_day_kyiv",
+    "day_of_week_kyiv",
+}
+_LR_RAW_CYCLICAL_COLS = {"hour_sin", "hour_cos", "is_weekend_kyiv"}
 
 
 class ClimatologyBaseline:
@@ -25,6 +36,35 @@ class ClimatologyBaseline:
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         hours = X["hour_of_day_kyiv"].astype(int).values
         probs = np.array([self.hourly_rates_.get(h, self.global_rate_) for h in hours], dtype=float)
+        return np.clip(probs, 1e-6, 1.0 - 1e-6)
+
+
+class RollingClimatologyBaseline:
+    """Causal trailing 14-day onset base rate baseline for non-stationary alert regimes."""
+
+    def __init__(self):
+        self.fallback_rate_: float = 0.058
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> "RollingClimatologyBaseline":
+        if "kyiv_is_active_at_T" in X.columns:
+            inact_mask = (X["kyiv_is_active_at_T"] == 0).to_numpy()
+            if int(inact_mask.sum()) > 0:
+                self.fallback_rate_ = float(y.loc[inact_mask].mean())
+                return self
+        self.fallback_rate_ = float(y.mean())
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        if "kyiv_onset_rate_14d" in X.columns:
+            base = X["kyiv_onset_rate_14d"].to_numpy(dtype=float)
+        else:
+            base = np.full(len(X), self.fallback_rate_, dtype=float)
+
+        if "kyiv_is_active_at_T" in X.columns:
+            is_act = (X["kyiv_is_active_at_T"].to_numpy() == 1.0)
+            probs = np.where(is_act, 1.0, base)
+        else:
+            probs = base
         return np.clip(probs, 1e-6, 1.0 - 1e-6)
 
 
@@ -51,11 +91,13 @@ class PersistenceBaseline:
 
 
 class LogisticRegressionModel:
-    """Standardized L2-regularized logistic regression baseline."""
+    """Pure-onset L2-regularized logistic regression with log1p transforms & regime calibration."""
 
-    def __init__(self, C: float = 1.0, random_state: int = 42):
+    def __init__(self, C: float = 0.2, random_state: int = 42):
         self.C = C
         self.random_state = random_state
+        self.feature_names_: List[str] = []
+        self.calibrator_: Optional[RegimeAwareCalibrator] = None
         self.pipeline_ = Pipeline(
             [
                 ("scaler", StandardScaler()),
@@ -63,10 +105,84 @@ class LogisticRegressionModel:
             ]
         )
 
+    @staticmethod
+    def _filter_inactive(X: pd.DataFrame, y: pd.Series) -> Tuple[pd.DataFrame, pd.Series]:
+        if "kyiv_is_active_at_T" in X.columns:
+            mask = (X["kyiv_is_active_at_T"] == 0).to_numpy()
+            if int(mask.sum()) >= 10:
+                return X.loc[mask], y.loc[mask]
+        return X, y
+
+    def _prepare_design_matrix(self, X: pd.DataFrame) -> pd.DataFrame:
+        df = X[self.feature_names_].copy()
+        for col in self.feature_names_:
+            if col not in _LR_RAW_CYCLICAL_COLS:
+                df[col] = np.log1p(np.maximum(0.0, df[col].to_numpy(dtype=float)))
+        return df
+
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "LogisticRegressionModel":
-        self.pipeline_.fit(X, y)
+        X_inact, y_inact = self._filter_inactive(X, y)
+        cols = [c for c in X.columns if c not in _LR_EXCLUDED_COLS]
+        self.feature_names_ = cols if cols else list(X.columns)
+        self.calibrator_ = None
+        self.pipeline_.fit(self._prepare_design_matrix(X_inact), y_inact)
+        return self
+
+    def fit_and_calibrate(
+        self,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_val: pd.DataFrame,
+        y_val: pd.Series,
+        refit_on_val: bool = True,
+    ) -> "LogisticRegressionModel":
+        X_tr0, y_tr0 = self._filter_inactive(X_train, y_train)
+        X_va0, y_va0 = self._filter_inactive(X_val, y_val)
+
+        cols = [c for c in X_train.columns if c not in _LR_EXCLUDED_COLS]
+        self.feature_names_ = cols if cols else list(X_train.columns)
+        self.pipeline_.fit(self._prepare_design_matrix(X_tr0), y_tr0)
+
+        cal: Optional[RegimeAwareCalibrator] = None
+        if "kyiv_onset_rate_14d" in X_tr0.columns and "kyiv_onset_rate_14d" in X_va0.columns and len(X_va0) >= 20:
+            raw_tr = self.pipeline_.predict_proba(self._prepare_design_matrix(X_tr0))[:, 1]
+            raw_va = self.pipeline_.predict_proba(self._prepare_design_matrix(X_va0))[:, 1]
+            cal = RegimeAwareCalibrator()
+            cal.tune(
+                raw_tr,
+                X_tr0["kyiv_onset_rate_14d"].to_numpy(),
+                raw_va,
+                X_va0["kyiv_onset_rate_14d"].to_numpy(),
+                y_va0.to_numpy(),
+            )
+
+        if refit_on_val and len(X_va0) > 0 and not X_train.index.equals(X_val.index):
+            X_full0 = pd.concat([X_tr0, X_va0])
+            y_full0 = pd.concat([y_tr0, y_va0])
+            self.pipeline_.fit(self._prepare_design_matrix(X_full0), y_full0)
+            if cal is not None and "kyiv_onset_rate_14d" in X_full0.columns:
+                raw_full = self.pipeline_.predict_proba(self._prepare_design_matrix(X_full0))[:, 1]
+                cal.fit_expectation(raw_full, X_full0["kyiv_onset_rate_14d"].to_numpy())
+
+        self.calibrator_ = cal
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        probs = self.pipeline_.predict_proba(X)[:, 1]
-        return np.clip(probs, 1e-6, 1.0 - 1e-6)
+        out = np.ones(len(X), dtype=float)
+        if "kyiv_is_active_at_T" in X.columns:
+            inact_mask = (X["kyiv_is_active_at_T"].to_numpy() == 0.0)
+        else:
+            inact_mask = np.ones(len(X), dtype=bool)
+
+        if np.any(inact_mask):
+            X_inact = X.loc[inact_mask]
+            raw_probs = self.pipeline_.predict_proba(self._prepare_design_matrix(X_inact))[:, 1]
+            if self.calibrator_ is not None and "kyiv_onset_rate_14d" in X_inact.columns:
+                out[inact_mask] = self.calibrator_.predict(
+                    raw_probs,
+                    X_inact["kyiv_onset_rate_14d"].to_numpy(),
+                )
+            else:
+                out[inact_mask] = raw_probs
+
+        return np.clip(out, 1e-6, 1.0 - 1e-6)

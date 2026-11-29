@@ -140,15 +140,32 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
         lines.append(
             pal.dim("  Пояснення:          тривога вже лунає в момент T, тому [T, T+1h) гарантовано перетинається.")
         )
-    lines.append(f"    ├─ Калібрована (LightGBM + Platt):  {res.prob_calibrated * 100:5.1f}%")
-    lines.append(f"    ├─ Сира оцінка (Raw LightGBM):      {res.prob_raw * 100:5.1f}%")
-    lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
-    lines.append(f"    └─ Кліматологія (Climatology):      {res.prob_climatology * 100:5.1f}%")
+        if res.continuation_prob_1h is not None and res.all_clear_prob_1h is not None:
+            cont_bar = _render_gauge(res.continuation_prob_1h)
+            cont_pct = f"{res.continuation_prob_1h * 100:5.1f}%"
+            clear_pct = f"{res.all_clear_prob_1h * 100:.1f}%"
+            end_hhmm = res.window_end_kyiv.strftime("%H:%M")
+            lines.append(
+                f"  ⏳ Ще триватиме о {end_hhmm}: [{cont_bar}] {pal.bold(cont_pct)}  "
+                f"(шанс відбою за 1 год: {clear_pct})"
+            )
+    else:
+        lines.append(f"    ├─ Калібрована (LightGBM + Regime): {res.prob_calibrated * 100:5.1f}%")
+        lines.append(f"    ├─ Сира оцінка (Raw LightGBM):      {res.prob_raw * 100:5.1f}%")
+        lines.append(f"    ├─ Кліматологія 14д (Rolling):      {res.prob_rolling_climatology * 100:5.1f}%")
+        lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
+        lines.append(f"    └─ Історична база (Climatology):    {res.prob_climatology * 100:5.1f}%")
 
     lines.append(pal.dim(thin))
     lines.append(
         "  🛰️  Сусідні області (Київська, Чернігівська, Сумська, Полтавська, Черкаська, Житомирська):"
     )
+    if res.neighbor_activity.active_neighbors_now:
+        act_desc = ", ".join(
+            f"{item.region} (з {item.started_at_kyiv}, {_format_duration_uk(item.minutes_ago)})"
+            for item in res.neighbor_activity.active_neighbors_now
+        )
+        lines.append(pal.red(f"     🔴 Активні зараз (підтверджені): {act_desc}"))
     lines.append(
         f"     Стартів за [T-1h, T): {res.neighbor_activity.starts_last_1h} "
         f"(Київська обл.: {res.neighbor_activity.kyiv_oblast_starts_last_1h})  |  "
@@ -224,6 +241,11 @@ def render_status(st: SystemStatus, pal: _Palette) -> str:
                 f"AUC={st.metadata.get('roc_auc_test')}  |  "
                 f"Onset Brier={st.metadata.get('onset_brier_test')}, AUC={st.metadata.get('onset_roc_auc_test')}"
             )
+            if st.metadata.get("continuation_roc_auc_test") is not None:
+                lines.append(
+                    f"     Continuation (T+1h): Brier={st.metadata.get('continuation_brier_test')}, "
+                    f"AUC={st.metadata.get('continuation_roc_auc_test')}"
+                )
     else:
         lines.append(
             f"  🤖 Моделі (LightGBM):  {pal.red('НЕ НАВЧЕНІ')} (відсутні: {', '.join(st.missing_models)})"

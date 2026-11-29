@@ -1,16 +1,18 @@
 """Train and evaluate models on chronological splits with strict leakage defense.
 
-Evaluates 4 models on the Test split (last 28 days by default: 2026-09-14 to 2026-10-12):
-1. Climatology Baseline
-2. Persistence Baseline
-3. Logistic Regression
-4. Calibrated LightGBM (Tuned & calibrated on Validation split)
+Evaluates models on the Test split (last 28 days by default: 2026-09-14 to 2026-10-12):
+- [T, T+1h) Alert Intersection (Overall + Subset A: New Alert Onset when inactive at T):
+  1. Climatology Baseline (historical hourly rate)
+  2. Rolling Climatology Baseline (causal trailing 14-day onset rate)
+  3. Persistence Baseline
+  4. Logistic Regression (pure-onset + log1p + regime calibration)
+  5. Calibrated LightGBM (pure-onset + post-calibration tuning + Train+Val refit)
 
-Generates:
-- Comprehensive metrics table (Brier Score, BSS, ROC-AUC, PR-AUC, LogLoss)
-- Stratified metrics: new alert onsets vs ongoing alert continuations
-- High-resolution figures in reports/figures/
-- Model artifacts & metadata in reports/models/
+- Subset B: Alert Continuation at T+1h (P(active at T+1h | active at T)):
+  1. Continuation Climatology
+  2. Continuation Rolling 14d
+  3. Continuation Logistic Regression
+  4. Continuation LightGBM (AlertContinuationModel)
 """
 
 import argparse
@@ -32,6 +34,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.calibration import calibration_curve
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -40,7 +44,8 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.calibration import calibration_curve
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from src.data.fetcher import (
     DEFAULT_SNAPSHOTS_DIR,
@@ -53,6 +58,7 @@ from src.data.grid import (
     TEST_START,
     TRAIN_START,
     VAL_START,
+    compute_continuation_target,
     compute_target,
     make_hourly_grid,
     split_time_series,
@@ -60,11 +66,14 @@ from src.data.grid import (
 from src.data.parser import parse_kyiv_digital_html, parse_volunteer_neighbor_starts
 from src.features.builder import build_feature_matrix
 from src.models import (
+    AlertContinuationModel,
     CalibratedLightGBM,
     ClimatologyBaseline,
     LogisticRegressionModel,
     PersistenceBaseline,
+    RollingClimatologyBaseline,
 )
+from src.models.lgbm import NON_TREE_CONT_COLS
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +82,7 @@ def compute_metrics(
     y_true: np.ndarray,
     y_prob: np.ndarray,
     climatology_brier: Optional[float] = None,
+    rolling_clim_brier: Optional[float] = None,
 ) -> dict:
     """Compute standard classification and calibration metrics."""
     brier = float(brier_score_loss(y_true, y_prob, pos_label=1))
@@ -82,7 +92,6 @@ def compute_metrics(
         else 0.0
     )
 
-    # ROC-AUC and PR-AUC require at least one positive and one negative sample
     n_pos = int(np.sum(y_true == 1))
     n_neg = int(np.sum(y_true == 0))
 
@@ -95,7 +104,7 @@ def compute_metrics(
 
     ll = float(log_loss(y_true, np.clip(y_prob, 1e-6, 1.0 - 1e-6), labels=[0, 1]))
 
-    return {
+    out = {
         "brier_score": round(brier, 5),
         "brier_skill_score": round(bss, 4),
         "roc_auc": round(roc_auc, 4) if not np.isnan(roc_auc) else "N/A",
@@ -104,6 +113,9 @@ def compute_metrics(
         "n_samples": len(y_true),
         "positive_rate": round(float(np.mean(y_true)), 4),
     }
+    if rolling_clim_brier is not None and rolling_clim_brier > 0:
+        out["bss_vs_rolling_clim"] = round(float(1.0 - (brier / rolling_clim_brier)), 4)
+    return out
 
 
 def _resolve_split_boundaries(
@@ -138,6 +150,14 @@ def _resolve_split_boundaries(
     return TRAIN_START, val_start, test_start, test_end
 
 
+def _prep_cont_lr_df(X: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    df = X[cols].copy()
+    for col in cols:
+        if col not in {"hour_sin", "hour_cos", "is_weekend_kyiv"}:
+            df[col] = np.log1p(np.maximum(0.0, df[col].to_numpy(dtype=float)))
+    return df
+
+
 def run_training(
     refresh: bool = False,
     latest: bool = False,
@@ -153,7 +173,7 @@ def run_training(
     models_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = Path(reports_dir) / "metrics_test.json"
 
-    # 1. Ingest & Sync Data (automatically downloads both datasets if missing)
+    # 1. Ingest & Sync Data
     logger.info("Syncing datasets (refresh=%s)...", refresh)
     snapshot, neighbor_csv = sync_datasets(
         snapshots_dir=snapshots_dir,
@@ -176,21 +196,22 @@ def run_training(
         len(neighbor_df),
     )
 
-    # 2. Build Grid & Target
+    # 2. Build Grid & Targets
     train_start, val_start, test_start, test_end = _resolve_split_boundaries(
         snap_ts, latest=latest, split_end=split_end
     )
     logger.info("Building hourly grid [%s to %s)...", train_start, test_end)
     grid = make_hourly_grid(train_start, test_end)
     y_all = compute_target(grid, alerts_df, snapshot_time_utc=snap_ts)
+    y_cont_all = compute_continuation_target(grid, alerts_df, snapshot_time_utc=snap_ts)
 
     # 3. Build Feature Matrix
     logger.info("Extracting causal features for %d hourly steps...", len(grid))
     X_all = build_feature_matrix(grid, alerts_df, neighbor_df)
 
-    # Combine into unified frame for splitting
     df_all = X_all.copy()
     df_all["target"] = y_all
+    df_all["target_cont"] = y_cont_all
 
     # 4. Strict Chronological Split
     logger.info("Splitting dataset into Train, Val, Test...")
@@ -202,12 +223,25 @@ def run_training(
         test_end=test_end,
     )
 
-    X_train, y_train = train_df.drop(columns=["target"]), train_df["target"]
-    X_val, y_val = val_df.drop(columns=["target"]), val_df["target"]
-    X_test, y_test = test_df.drop(columns=["target"]), test_df["target"]
+    drop_targets = ["target", "target_cont"]
+    X_train, y_train, y_cont_train = (
+        train_df.drop(columns=drop_targets),
+        train_df["target"],
+        train_df["target_cont"],
+    )
+    X_val, y_val, y_cont_val = (
+        val_df.drop(columns=drop_targets),
+        val_df["target"],
+        val_df["target_cont"],
+    )
+    X_test, y_test, y_cont_test = (
+        test_df.drop(columns=drop_targets),
+        test_df["target"],
+        test_df["target_cont"],
+    )
 
     logger.info(
-        "Train size: %d hours (pos: %.1f%%) | Val: %d hours (pos: %.1f%%) | Test: %d hours (pos: %.1f%%)",
+        "Train: %d hours (pos: %.1f%%) | Val: %d hours (pos: %.1f%%) | Test: %d hours (pos: %.1f%%)",
         len(X_train),
         y_train.mean() * 100,
         len(X_val),
@@ -216,92 +250,187 @@ def run_training(
         y_test.mean() * 100,
     )
 
-    # 5. Fit Models
+    # 5. Fit Models for [T, T+1h)
     models = {}
 
     logger.info("Fitting Climatology baseline...")
     clim = ClimatologyBaseline().fit(X_train, y_train)
     models["Climatology"] = clim
 
+    logger.info("Fitting Rolling Climatology (14d) baseline...")
+    rclim = RollingClimatologyBaseline().fit(X_train, y_train)
+    models["RollingClimatology"] = rclim
+
     logger.info("Fitting Persistence baseline...")
     pers = PersistenceBaseline().fit(X_train, y_train)
     models["Persistence"] = pers
 
-    logger.info("Fitting Logistic Regression baseline...")
-    lr = LogisticRegressionModel().fit(X_train, y_train)
+    logger.info("Fitting pure-onset Logistic Regression...")
+    lr = LogisticRegressionModel().fit_and_calibrate(X_train, y_train, X_val, y_val)
     models["LogisticRegression"] = lr
 
-    logger.info("Fitting, tuning, and calibrating LightGBM...")
+    logger.info("Fitting, tuning, and calibrating pure-onset LightGBM...")
     lgbm = CalibratedLightGBM()
     tune_res = lgbm.fit_and_tune(X_train, y_train, X_val, y_val)
     logger.info("LightGBM best validation result: %s", tune_res)
     models["LightGBM"] = lgbm
 
+    # 6. Fit Subset B Continuation Models (active at T -> still active at T+1h)
+    logger.info("Fitting AlertContinuationModel for Subset B (active at T -> still active at T+1h)...")
+    cont_lgbm = AlertContinuationModel()
+    cont_tune_res = cont_lgbm.fit_and_tune(X_train, y_cont_train, X_val, y_cont_val)
+    logger.info("Continuation LightGBM result: %s", cont_tune_res)
+
     # Save model artifacts
     joblib.dump(lgbm, models_dir / "lightgbm_calibrated.joblib")
+    joblib.dump(cont_lgbm, models_dir / "continuation_lightgbm.joblib")
     joblib.dump(clim, models_dir / "climatology_baseline.joblib")
+    joblib.dump(rclim, models_dir / "rolling_climatology_baseline.joblib")
     joblib.dump(pers, models_dir / "persistence_baseline.joblib")
     joblib.dump(lr, models_dir / "logistic_regression.joblib")
 
-    # 6. Evaluate on Test Split
+    # 7. Evaluate on Test Split
     logger.info("Evaluating all models on Test split (%s to %s)...", test_start, test_end)
-
     test_preds = {name: m.predict_proba(X_test) for name, m in models.items()}
 
     clim_test_brier = brier_score_loss(y_test, test_preds["Climatology"], pos_label=1)
+    rclim_test_brier = brier_score_loss(y_test, test_preds["RollingClimatology"], pos_label=1)
 
     mask_inactive = (X_test["kyiv_is_active_at_T"] == 0).values
     mask_active = (X_test["kyiv_is_active_at_T"] == 1).values
 
-    clim_inactive_brier = brier_score_loss(
+    clim_inact_brier = brier_score_loss(
         y_test[mask_inactive], test_preds["Climatology"][mask_inactive], pos_label=1
     )
-    clim_active_brier = brier_score_loss(
-        y_test[mask_active], test_preds["Climatology"][mask_active], pos_label=1
+    rclim_inact_brier = brier_score_loss(
+        y_test[mask_inactive], test_preds["RollingClimatology"][mask_inactive], pos_label=1
     )
 
     results_overall = {}
     results_inactive = {}
-    results_active = {}
-
     for name, p in test_preds.items():
-        results_overall[name] = compute_metrics(y_test.values, p, climatology_brier=clim_test_brier)
-        results_inactive[name] = compute_metrics(
-            y_test.values[mask_inactive], p[mask_inactive], climatology_brier=clim_inactive_brier
+        results_overall[name] = compute_metrics(
+            y_test.values,
+            p,
+            climatology_brier=clim_test_brier,
+            rolling_clim_brier=rclim_test_brier,
         )
-        results_active[name] = compute_metrics(
-            y_test.values[mask_active], p[mask_active], climatology_brier=clim_active_brier
+        results_inactive[name] = compute_metrics(
+            y_test.values[mask_inactive],
+            p[mask_inactive],
+            climatology_brier=clim_inact_brier,
+            rolling_clim_brier=rclim_inact_brier,
         )
 
-    # 7. Print Terminal Summary Tables
-    print("\n" + "=" * 95)
+    # Evaluate Subset B Continuation models on active hours
+    mask_tr_act = (X_train["kyiv_is_active_at_T"] == 1).to_numpy()
+    mask_va_act = (X_val["kyiv_is_active_at_T"] == 1).to_numpy()
+    X_te_act = X_test.loc[mask_active]
+    y_te_cont = y_cont_test.loc[mask_active].to_numpy()
+
+    p_cont_hist = float(y_cont_train.loc[mask_tr_act].mean()) if mask_tr_act.any() else 0.5
+    cont_preds = {
+        "ContinuationClimatology": np.full(len(X_te_act), p_cont_hist, dtype=float),
+    }
+
+    # Causal rolling 14d continuation rate from completed active hours [T-336h, T-1h]
+    act_mask_all = (df_all["kyiv_is_active_at_T"] == 1).astype(float)
+    cont_hit_all = ((df_all["kyiv_is_active_at_T"] == 1) & (df_all["target_cont"] == 1)).astype(float)
+    roll_cont_series = (
+        cont_hit_all.shift(1).rolling(336, min_periods=12).sum()
+        / act_mask_all.shift(1).rolling(336, min_periods=12).sum().replace(0, np.nan)
+    ).fillna(p_cont_hist).clip(0.05, 0.95)
+    cont_preds["ContinuationRolling14d"] = roll_cont_series.loc[X_te_act.index].to_numpy()
+
+    # Continuation Logistic Regression
+    cont_lr_cols = [
+        c
+        for c in X_train.columns
+        if c not in NON_TREE_CONT_COLS and c not in {"hour_of_day_kyiv", "day_of_week_kyiv"}
+    ]
+    X_trva_act = pd.concat([X_train.loc[mask_tr_act], X_val.loc[mask_va_act]])
+    y_trva_cont = pd.concat([y_cont_train.loc[mask_tr_act], y_cont_val.loc[mask_va_act]])
+    cont_lr = Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(C=0.2, max_iter=1000, random_state=42)),
+        ]
+    )
+    cont_lr.fit(_prep_cont_lr_df(X_trva_act, cont_lr_cols), y_trva_cont)
+    cont_preds["ContinuationLogistic"] = np.clip(
+        cont_lr.predict_proba(_prep_cont_lr_df(X_te_act, cont_lr_cols))[:, 1],
+        1e-6,
+        1.0 - 1e-6,
+    )
+    cont_preds["ContinuationLightGBM"] = cont_lgbm.predict_proba(X_te_act)
+
+    cont_clim_brier = brier_score_loss(y_te_cont, cont_preds["ContinuationClimatology"], pos_label=1)
+    cont_roll_brier = brier_score_loss(y_te_cont, cont_preds["ContinuationRolling14d"], pos_label=1)
+    results_continuation = {
+        name: compute_metrics(
+            y_te_cont,
+            p,
+            climatology_brier=cont_clim_brier,
+            rolling_clim_brier=cont_roll_brier,
+        )
+        for name, p in cont_preds.items()
+    }
+
+    # 8. Print Terminal Summary Tables
+    print("\n" + "=" * 102)
     print(
         f"TEST EVALUATION REPORT ({test_start.strftime('%Y-%m-%d %H:%M')} to "
         f"{test_end.strftime('%Y-%m-%d %H:%M')} UTC, {len(X_test)} HOURS)"
     )
-    print("=" * 95)
+    print("=" * 102)
 
-    print(f"\n--- 1. OVERALL TEST METRICS (ALL {len(X_test)} HOURS) ---")
+    print(f"\n--- 1. OVERALL TEST METRICS [T, T+1h) (ALL {len(X_test)} HOURS) ---")
     df_res_overall = pd.DataFrame(results_overall).T
     print(
         df_res_overall[
-            ["brier_score", "brier_skill_score", "roc_auc", "pr_auc", "log_loss", "n_samples"]
+            [
+                "brier_score",
+                "brier_skill_score",
+                "bss_vs_rolling_clim",
+                "roc_auc",
+                "pr_auc",
+                "log_loss",
+            ]
         ].to_string()
     )
 
-    print(f"\n--- 2. SUBSET A: NO ALERT AT T (NEW ALERT ONSET) [N = {mask_inactive.sum()} hours] ---")
+    print(f"\n--- 2. SUBSET A: NEW ALERT ONSET (kyiv_is_active_at_T == 0) [N = {mask_inactive.sum()} hours] ---")
     df_res_inactive = pd.DataFrame(results_inactive).T
     print(
         df_res_inactive[
-            ["brier_score", "brier_skill_score", "roc_auc", "pr_auc", "log_loss", "positive_rate"]
+            [
+                "brier_score",
+                "brier_skill_score",
+                "bss_vs_rolling_clim",
+                "roc_auc",
+                "pr_auc",
+                "log_loss",
+                "positive_rate",
+            ]
         ].to_string()
     )
 
-    print(f"\n--- 3. SUBSET B: ALERT ONGOING AT T (CONTINUATION) [N = {mask_active.sum()} hours] ---")
-    df_res_active = pd.DataFrame(results_active).T
     print(
-        df_res_active[
-            ["brier_score", "brier_skill_score", "roc_auc", "pr_auc", "log_loss", "positive_rate"]
+        f"\n--- 3. SUBSET B: ALERT CONTINUATION AT T+1h (kyiv_is_active_at_T == 1) "
+        f"[N = {mask_active.sum()} hours] ---"
+    )
+    df_res_cont = pd.DataFrame(results_continuation).T
+    print(
+        df_res_cont[
+            [
+                "brier_score",
+                "brier_skill_score",
+                "bss_vs_rolling_clim",
+                "roc_auc",
+                "pr_auc",
+                "log_loss",
+                "positive_rate",
+            ]
         ].to_string()
     )
 
@@ -309,8 +438,9 @@ def run_training(
     metrics_summary = {
         "overall": results_overall,
         "new_alert_onset": results_inactive,
-        "alert_continuation": results_active,
-        "tuning": tune_res,
+        "alert_continuation_1h": results_continuation,
+        "tuning_onset": tune_res,
+        "tuning_continuation": cont_tune_res,
     }
     metrics_path.write_text(json.dumps(metrics_summary, indent=2), encoding="utf-8")
 
@@ -328,10 +458,13 @@ def run_training(
         "roc_auc_test": results_overall["LightGBM"]["roc_auc"],
         "onset_brier_test": results_inactive["LightGBM"]["brier_score"],
         "onset_roc_auc_test": results_inactive["LightGBM"]["roc_auc"],
+        "onset_bss_vs_rolling_clim": results_inactive["LightGBM"]["bss_vs_rolling_clim"],
+        "continuation_brier_test": results_continuation["ContinuationLightGBM"]["brier_score"],
+        "continuation_roc_auc_test": results_continuation["ContinuationLightGBM"]["roc_auc"],
     }
     (models_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    # 8. Generate & Save Figures
+    # 9. Generate & Save Figures
     logger.info("Generating figures in %s...", figures_dir)
     plt.style.use(
         "seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default"
@@ -339,35 +472,39 @@ def run_training(
 
     colors = {
         "Climatology": "gray",
+        "RollingClimatology": "#8c564b",
         "Persistence": "orange",
         "LogisticRegression": "blue",
         "LightGBM": "green",
     }
 
-    # Figure 1: ROC & PR Curves
+    # Figure 1: ROC & PR Curves on Subset A (New Alert Onset — the non-trivial ML task)
+    y_te_inact = y_test.values[mask_inactive]
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    for name, p in test_preds.items():
-        fpr, tpr, _ = roc_curve(y_test, p)
-        auc_val = roc_auc_score(y_test, p)
+    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+        p_sub = test_preds[name][mask_inactive]
+        fpr, tpr, _ = roc_curve(y_te_inact, p_sub)
+        auc_val = roc_auc_score(y_te_inact, p_sub)
         axes[0].plot(fpr, tpr, label=f"{name} (AUC = {auc_val:.3f})", color=colors[name], lw=2)
     axes[0].plot([0, 1], [0, 1], "k--", alpha=0.5)
-    axes[0].set_title("ROC Curve — Out-of-Sample Test (28 Days)", fontsize=13, fontweight="bold")
+    axes[0].set_title("ROC Curve — Subset A: New Alert Onset (28 Days)", fontsize=12.5, fontweight="bold")
     axes[0].set_xlabel("False Positive Rate", fontsize=11)
     axes[0].set_ylabel("True Positive Rate", fontsize=11)
     axes[0].legend(loc="lower right")
 
-    for name, p in test_preds.items():
-        prec, rec, _ = precision_recall_curve(y_test, p)
-        pr_val = average_precision_score(y_test, p)
+    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+        p_sub = test_preds[name][mask_inactive]
+        prec, rec, _ = precision_recall_curve(y_te_inact, p_sub)
+        pr_val = average_precision_score(y_te_inact, p_sub)
         axes[1].plot(rec, prec, label=f"{name} (PR-AUC = {pr_val:.3f})", color=colors[name], lw=2)
     axes[1].axhline(
-        y_test.mean(),
+        y_te_inact.mean(),
         color="k",
         linestyle="--",
         alpha=0.5,
-        label=f"Base Rate ({y_test.mean():.2f})",
+        label=f"Base Rate ({y_te_inact.mean():.2f})",
     )
-    axes[1].set_title("Precision-Recall Curve — Out-of-Sample Test", fontsize=13, fontweight="bold")
+    axes[1].set_title("Precision-Recall — Subset A: New Alert Onset", fontsize=12.5, fontweight="bold")
     axes[1].set_xlabel("Recall", fontsize=11)
     axes[1].set_ylabel("Precision", fontsize=11)
     axes[1].legend(loc="upper right")
@@ -376,16 +513,27 @@ def run_training(
     plt.savefig(fig1_path, dpi=200)
     plt.close()
 
-    # Figure 2: Calibration Curves (Reliability Diagram)
-    fig, ax = plt.subplots(figsize=(8, 7))
-    for name, p in test_preds.items():
-        prob_true, prob_pred = calibration_curve(y_test, p, n_bins=10, strategy="uniform")
-        ax.plot(prob_pred, prob_true, marker="o", label=f"{name}", color=colors[name], lw=2)
-    ax.plot([0, 1], [0, 1], "k--", label="Perfectly Calibrated", alpha=0.7)
-    ax.set_title("Calibration Curve (Reliability Diagram) — Test Split", fontsize=13, fontweight="bold")
-    ax.set_xlabel("Mean Predicted Probability", fontsize=11)
-    ax.set_ylabel("Fraction of Positives (Empirical)", fontsize=11)
-    ax.legend(loc="upper left")
+    # Figure 2: Calibration Curves (Overall + Subset A)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+        prob_true, prob_pred = calibration_curve(y_test, test_preds[name], n_bins=8, strategy="uniform")
+        axes[0].plot(prob_pred, prob_true, marker="o", label=name, color=colors[name], lw=2)
+    axes[0].plot([0, 1], [0, 1], "k--", label="Perfectly Calibrated", alpha=0.7)
+    axes[0].set_title("Calibration Curve — Overall Test Split", fontsize=12.5, fontweight="bold")
+    axes[0].set_xlabel("Mean Predicted Probability", fontsize=11)
+    axes[0].set_ylabel("Fraction of Positives", fontsize=11)
+    axes[0].legend(loc="upper left")
+
+    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+        prob_true, prob_pred = calibration_curve(
+            y_te_inact, test_preds[name][mask_inactive], n_bins=8, strategy="uniform"
+        )
+        axes[1].plot(prob_pred, prob_true, marker="o", label=name, color=colors[name], lw=2)
+    axes[1].plot([0, 1], [0, 1], "k--", label="Perfectly Calibrated", alpha=0.7)
+    axes[1].set_title("Calibration Curve — Subset A: New Alert Onset", fontsize=12.5, fontweight="bold")
+    axes[1].set_xlabel("Mean Predicted Probability", fontsize=11)
+    axes[1].set_ylabel("Fraction of Positives", fontsize=11)
+    axes[1].legend(loc="upper left")
     plt.tight_layout()
     fig2_path = figures_dir / "calibration_curve.png"
     plt.savefig(fig2_path, dpi=200)
@@ -393,11 +541,11 @@ def run_training(
 
     # Figure 3: Feature Importance (Gain)
     fi_df = lgbm.feature_importances_
-    top_fi = fi_df.head(12).sort_values("importance_gain", ascending=True)
+    top_fi = fi_df.head(15).sort_values("importance_gain", ascending=True)
 
-    fig, ax = plt.subplots(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(10, 6.5))
     ax.barh(top_fi["feature"], top_fi["importance_gain"], color="#2b5c8f")
-    ax.set_title("LightGBM Feature Importance (Gain)", fontsize=13, fontweight="bold")
+    ax.set_title("Pure-Onset LightGBM Feature Importance (Gain)", fontsize=13, fontweight="bold")
     ax.set_xlabel("Total Gain", fontsize=11)
     plt.tight_layout()
     fig3_path = figures_dir / "feature_importance.png"
@@ -411,7 +559,7 @@ def run_training(
     t_idx = y_test.index[t_mask]
     y_sub = y_test[t_mask]
     p_lgbm_sub = test_preds["LightGBM"][t_mask]
-    p_pers_sub = test_preds["Persistence"][t_mask]
+    p_rclim_sub = test_preds["RollingClimatology"][t_mask]
 
     fig, ax = plt.subplots(figsize=(15, 6))
     ax.fill_between(
@@ -423,8 +571,8 @@ def run_training(
         step="post",
         label="Actual Alert Active in [T, T+1h)",
     )
-    ax.plot(t_idx, p_lgbm_sub, label="LightGBM Predicted Prob", color="darkgreen", lw=2)
-    ax.plot(t_idx, p_pers_sub, label="Persistence Baseline", color="orange", lw=1.5, linestyle="--")
+    ax.plot(t_idx, p_lgbm_sub, label="LightGBM (Regime-Calibrated)", color="darkgreen", lw=2)
+    ax.plot(t_idx, p_rclim_sub, label="Rolling Climatology (14d)", color="#8c564b", lw=1.5, linestyle="--")
 
     ax.set_title(
         f"Forecast Timeline vs Ground Truth (Last 7 Days: "
@@ -441,16 +589,17 @@ def run_training(
     plt.savefig(fig4_path, dpi=200)
     plt.close()
 
-    print("\n" + "=" * 95)
+    print("\n" + "=" * 102)
     print("SAVED ARTIFACTS AND FIGURES:")
-    print("=" * 95)
-    print(f"  - Metrics:  {metrics_path}")
-    print(f"  - Metadata: {models_dir / 'metadata.json'}")
-    print(f"  - Model:    {models_dir / 'lightgbm_calibrated.joblib'}")
-    print(f"  - Figure 1: {fig1_path}")
-    print(f"  - Figure 2: {fig2_path}")
-    print(f"  - Figure 3: {fig3_path}")
-    print(f"  - Figure 4: {fig4_path}")
+    print("=" * 102)
+    print(f"  - Metrics:      {metrics_path}")
+    print(f"  - Metadata:     {models_dir / 'metadata.json'}")
+    print(f"  - Onset Model:  {models_dir / 'lightgbm_calibrated.joblib'}")
+    print(f"  - Cont Model:   {models_dir / 'continuation_lightgbm.joblib'}")
+    print(f"  - Figure 1:     {fig1_path}")
+    print(f"  - Figure 2:     {fig2_path}")
+    print(f"  - Figure 3:     {fig3_path}")
+    print(f"  - Figure 4:     {fig4_path}")
 
     return metadata
 

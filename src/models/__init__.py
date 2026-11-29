@@ -1,9 +1,23 @@
-from src.models.baselines import ClimatologyBaseline, PersistenceBaseline, LogisticRegressionModel
-from src.models.lgbm import CalibratedLightGBM
+from src.models.baselines import (
+    ClimatologyBaseline,
+    LogisticRegressionModel,
+    PersistenceBaseline,
+    RollingClimatologyBaseline,
+)
+from src.models.lgbm import (
+    AlertContinuationModel,
+    CalibratedLightGBM,
+    PlattCalibrator,
+    RegimeAwareCalibrator,
+)
 
 __all__ = [
     "ClimatologyBaseline",
+    "RollingClimatologyBaseline",
     "PersistenceBaseline",
     "LogisticRegressionModel",
     "CalibratedLightGBM",
+    "AlertContinuationModel",
+    "PlattCalibrator",
+    "RegimeAwareCalibrator",
 ]

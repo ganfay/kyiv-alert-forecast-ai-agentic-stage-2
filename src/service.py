@@ -20,7 +20,11 @@ from src.data.fetcher import (
     parse_snapshot_timestamp,
     sync_datasets,
 )
-from src.data.parser import parse_kyiv_digital_html, parse_volunteer_neighbor_starts
+from src.data.parser import (
+    parse_kyiv_digital_html,
+    parse_volunteer_neighbor_alerts,
+    parse_volunteer_neighbor_starts,
+)
 from src.features.builder import extract_single_timestamp_features
 
 KYIV_TZ = zoneinfo.ZoneInfo("Europe/Kyiv")
@@ -89,6 +93,7 @@ class NeighborActivityInfo:
     kyiv_oblast_starts_last_1h: int
     east_corridor_decay_12h: float
     recent_starts_3h: List[NeighborStartItem] = field(default_factory=list)
+    active_neighbors_now: List[NeighborStartItem] = field(default_factory=list)
 
 
 @dataclass
@@ -110,11 +115,14 @@ class ForecastResult:
     prob_raw: float
     prob_persistence: float
     prob_climatology: float
+    prob_rolling_climatology: float
     risk_code: str
     risk_label: str
     kyiv_status: KyivStatusInfo
     neighbor_activity: NeighborActivityInfo
     freshness: FreshnessInfo
+    continuation_prob_1h: Optional[float] = None
+    all_clear_prob_1h: Optional[float] = None
     warnings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -149,14 +157,32 @@ class ForecastResult:
             },
             "forecast_probability_lgbm_calibrated": round(self.prob_calibrated, 4),
             "forecast_probability_lgbm_raw": round(self.prob_raw, 4),
+            "baseline_rolling_climatology": round(self.prob_rolling_climatology, 4),
             "baseline_persistence": round(self.prob_persistence, 4),
             "baseline_climatology": round(self.prob_climatology, 4),
+            "continuation_at_T_plus_1h": (
+                {
+                    "still_active_probability": round(self.continuation_prob_1h, 4),
+                    "all_clear_probability": round(self.all_clear_prob_1h, 4),
+                }
+                if self.continuation_prob_1h is not None and self.all_clear_prob_1h is not None
+                else None
+            ),
             "neighbor_activity": {
                 "starts_last_1h": self.neighbor_activity.starts_last_1h,
                 "starts_last_3h": self.neighbor_activity.starts_last_3h,
                 "starts_last_6h": self.neighbor_activity.starts_last_6h,
                 "kyiv_oblast_starts_last_1h": self.neighbor_activity.kyiv_oblast_starts_last_1h,
                 "east_corridor_decay_12h": round(self.neighbor_activity.east_corridor_decay_12h, 4),
+                "active_now": [
+                    {
+                        "region": item.region,
+                        "started_at_kyiv": item.started_at_kyiv,
+                        "started_at_utc": item.started_at_utc,
+                        "minutes_ago": round(item.minutes_ago, 1),
+                    }
+                    for item in self.neighbor_activity.active_neighbors_now
+                ],
                 "recent_starts_3h": [
                     {
                         "region": item.region,
@@ -378,7 +404,9 @@ class AlertForecastService:
 
         required_models = [
             "lightgbm_calibrated.joblib",
+            "continuation_lightgbm.joblib",
             "climatology_baseline.joblib",
+            "rolling_climatology_baseline.joblib",
             "persistence_baseline.joblib",
             "logistic_regression.joblib",
         ]
@@ -624,7 +652,8 @@ class AlertForecastService:
         assert snapshot_path is not None and snap_ts is not None
 
         alerts_df = parse_kyiv_digital_html(snapshot_path)
-        neighbor_df = parse_volunteer_neighbor_starts(self.volunteer_path)
+        neighbor_alerts_df = parse_volunteer_neighbor_alerts(self.volunteer_path)
+        neighbor_df = neighbor_alerts_df[["region", "started_at"]]
 
         if t_utc > snap_ts + pd.Timedelta(minutes=5):
             raise DataStaleError(
@@ -653,11 +682,26 @@ class AlertForecastService:
         prob_raw = float(lgbm.predict_proba_raw(X_single)[0]) if hasattr(lgbm, "predict_proba_raw") else prob_lgbm
 
         clim_path = self.models_dir / "climatology_baseline.joblib"
+        rclim_path = self.models_dir / "rolling_climatology_baseline.joblib"
         pers_path = self.models_dir / "persistence_baseline.joblib"
         prob_clim = float(joblib.load(clim_path).predict_proba(X_single)[0]) if clim_path.exists() else 0.14
         prob_pers = float(joblib.load(pers_path).predict_proba(X_single)[0]) if pers_path.exists() else 0.50
 
         is_active = bool(feats_dict["kyiv_is_active_at_T"])
+        if rclim_path.exists():
+            prob_rclim = float(joblib.load(rclim_path).predict_proba(X_single)[0])
+        else:
+            prob_rclim = 1.0 - 1e-6 if is_active else float(feats_dict["kyiv_onset_rate_14d"])
+
+        cont_prob_1h: Optional[float] = None
+        all_clear_prob_1h: Optional[float] = None
+        if is_active:
+            cont_path = self.models_dir / "continuation_lightgbm.joblib"
+            if cont_path.exists():
+                cont_model = joblib.load(cont_path)
+                cont_prob_1h = float(cont_model.predict_proba(X_single)[0])
+                all_clear_prob_1h = float(max(0.0, min(1.0, 1.0 - cont_prob_1h)))
+
         active_dur = float(feats_dict["kyiv_active_duration_min_at_T"])
         hours_since_end = float(feats_dict["kyiv_hours_since_last_end"])
         minutes_last_24h = float(feats_dict["kyiv_minutes_last_24h"])
@@ -686,11 +730,14 @@ class AlertForecastService:
                 )
 
         recent_starts_3h: List[NeighborStartItem] = []
-        if not neighbor_df.empty:
-            mask_3h = (neighbor_df["started_at"] >= t_utc - pd.Timedelta(hours=3)) & (
-                neighbor_df["started_at"] < t_utc
+        active_neighbors_now: List[NeighborStartItem] = []
+        if not neighbor_alerts_df.empty:
+            mask_3h = (neighbor_alerts_df["started_at"] >= t_utc - pd.Timedelta(hours=3)) & (
+                neighbor_alerts_df["started_at"] < t_utc
             )
-            for _, row in neighbor_df.loc[mask_3h].sort_values("started_at", ascending=False).iterrows():
+            for _, row in (
+                neighbor_alerts_df.loc[mask_3h].sort_values("started_at", ascending=False).iterrows()
+            ):
                 st = row["started_at"]
                 recent_starts_3h.append(
                     NeighborStartItem(
@@ -700,6 +747,28 @@ class AlertForecastService:
                         minutes_ago=max(0.0, (t_utc - st).total_seconds() / 60.0),
                     )
                 )
+
+            act_neigh_mask = (
+                (~neighbor_alerts_df["naive"].astype(bool))
+                & (neighbor_alerts_df["started_at"] <= t_utc)
+                & (neighbor_alerts_df["finished_at"] > t_utc)
+            )
+            if act_neigh_mask.any():
+                act_rows = (
+                    neighbor_alerts_df.loc[act_neigh_mask]
+                    .sort_values("started_at", ascending=False)
+                    .drop_duplicates(subset=["region"], keep="first")
+                )
+                for _, row in act_rows.iterrows():
+                    st = row["started_at"]
+                    active_neighbors_now.append(
+                        NeighborStartItem(
+                            region=str(row["region"]),
+                            started_at_kyiv=st.tz_convert(KYIV_TZ).strftime("%H:%M"),
+                            started_at_utc=st.isoformat(),
+                            minutes_ago=max(0.0, (t_utc - st).total_seconds() / 60.0),
+                        )
+                    )
 
         risk_code, risk_label = _classify_risk(is_active, prob_lgbm)
         t_kyiv = t_utc.tz_convert(KYIV_TZ)
@@ -717,6 +786,7 @@ class AlertForecastService:
             prob_raw=prob_raw,
             prob_persistence=prob_pers,
             prob_climatology=prob_clim,
+            prob_rolling_climatology=prob_rclim,
             risk_code=risk_code,
             risk_label=risk_label,
             kyiv_status=KyivStatusInfo(
@@ -734,6 +804,7 @@ class AlertForecastService:
                 kyiv_oblast_starts_last_1h=int(feats_dict["kyiv_oblast_starts_last_1h"]),
                 east_corridor_decay_12h=float(feats_dict["east_corridor_decay_12h"]),
                 recent_starts_3h=recent_starts_3h,
+                active_neighbors_now=active_neighbors_now,
             ),
             freshness=FreshnessInfo(
                 snapshot_file=str(snapshot_path),
@@ -742,5 +813,7 @@ class AlertForecastService:
                 volunteer_latest_event_utc=vol_latest_ts.isoformat() if vol_latest_ts is not None else None,
                 warnings=warnings,
             ),
+            continuation_prob_1h=cont_prob_1h,
+            all_clear_prob_1h=all_clear_prob_1h,
             warnings=warnings,
         )

@@ -1,4 +1,4 @@
-"""Time-series hourly grid builder and causal target generator."""
+"""Time-series hourly grid builder and causal target generators."""
 
 from typing import Optional, Tuple
 import numpy as np
@@ -9,6 +9,8 @@ TRAIN_START = pd.Timestamp("2022-03-01 00:00:00", tz="UTC")
 VAL_START = pd.Timestamp("2026-08-17 14:00:00", tz="UTC")
 TEST_START = pd.Timestamp("2026-09-14 14:00:00", tz="UTC")
 TEST_END = pd.Timestamp("2026-10-12 14:00:00", tz="UTC")
+
+_FAR_FUTURE = pd.Timestamp("2100-01-01", tz="UTC")
 
 
 def _ensure_utc_index(grid: pd.DatetimeIndex) -> pd.DatetimeIndex:
@@ -34,24 +36,12 @@ def make_hourly_grid(start_time: pd.Timestamp, end_time: pd.Timestamp) -> pd.Dat
     return pd.date_range(start_time, end_time, freq="1h", inclusive="left")
 
 
-def compute_target(
+def _guard_snapshot_and_prepare_arrays(
     grid: pd.DatetimeIndex,
     alerts_df: pd.DataFrame,
-    snapshot_time_utc: Optional[pd.Timestamp] = None,
-) -> pd.Series:
-    """Compute binary target Y_T for each hour T in the grid.
-
-    Y_T = 1 if any alert in alerts_df intersects [T, T + 1h), else 0.
-    An alert intersects [T, T + 1h) if:
-        started_at < T + 1h AND (finished_at > T OR finished_at is NaT)
-
-    If snapshot_time_utc (or ``alerts_df.attrs["snapshot_time_utc"]``) is present,
-    raises ValueError when ``grid.max() > snapshot_time_utc`` so ongoing alerts
-    (finished_at = NaT) cannot fabricate future positive labels beyond snapshot time.
-    """
-    if len(grid) == 0:
-        return pd.Series([], index=grid, name="target_in_1h", dtype=int)
-
+    snapshot_time_utc: Optional[pd.Timestamp],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Validate snapshot observation horizon and return UTC nanosecond arrays."""
     grid_utc = _ensure_utc_index(grid)
     effective_snap = (
         snapshot_time_utc
@@ -67,18 +57,38 @@ def compute_target(
             )
 
     if alerts_df.empty:
-        return pd.Series(0, index=grid, name="target_in_1h", dtype=int)
+        return None
 
     alerts_sorted = alerts_df.sort_values("started_at").reset_index(drop=True)
     starts_ns = pd.DatetimeIndex(alerts_sorted["started_at"]).tz_convert("UTC").as_unit("ns").asi8
-    far_future = pd.Timestamp("2100-01-01", tz="UTC")
-    finishes_series = pd.to_datetime(alerts_sorted["finished_at"], utc=True).fillna(far_future)
+    finishes_series = pd.to_datetime(alerts_sorted["finished_at"], utc=True).fillna(_FAR_FUTURE)
     finishes_ns = pd.DatetimeIndex(finishes_series).as_unit("ns").asi8
     prefix_max_fin = np.maximum.accumulate(finishes_ns)
 
     grid_ns = grid_utc.as_unit("ns").asi8
     grid_next_ns = (grid_utc + pd.Timedelta(hours=1)).as_unit("ns").asi8
+    return grid_ns, grid_next_ns, starts_ns, finishes_ns, prefix_max_fin
 
+
+def compute_target(
+    grid: pd.DatetimeIndex,
+    alerts_df: pd.DataFrame,
+    snapshot_time_utc: Optional[pd.Timestamp] = None,
+) -> pd.Series:
+    """Compute binary target Y_T for each hour T in the grid.
+
+    Y_T = 1 if any alert in alerts_df intersects [T, T + 1h), else 0.
+    An alert intersects [T, T + 1h) if:
+        started_at < T + 1h AND (finished_at > T OR finished_at is NaT)
+    """
+    if len(grid) == 0:
+        return pd.Series([], index=grid, name="target_in_1h", dtype=int)
+
+    prepped = _guard_snapshot_and_prepare_arrays(grid, alerts_df, snapshot_time_utc)
+    if prepped is None:
+        return pd.Series(0, index=grid, name="target_in_1h", dtype=int)
+
+    grid_ns, grid_next_ns, starts_ns, _, prefix_max_fin = prepped
     idx_end = np.searchsorted(starts_ns, grid_next_ns, side="left")
     targets = np.zeros(len(grid), dtype=int)
     valid = idx_end > 0
@@ -86,6 +96,33 @@ def compute_target(
         targets[valid] = (prefix_max_fin[idx_end[valid] - 1] > grid_ns[valid]).astype(int)
 
     return pd.Series(targets, index=grid, name="target_in_1h", dtype=int)
+
+
+def compute_continuation_target(
+    grid: pd.DatetimeIndex,
+    alerts_df: pd.DataFrame,
+    snapshot_time_utc: Optional[pd.Timestamp] = None,
+) -> pd.Series:
+    """Compute binary continuation target Y^cont_T = 1 iff an alert is active at T + 1h.
+
+    Active at T + 1h means:
+        started_at <= T + 1h AND (finished_at > T + 1h OR finished_at is NaT)
+    """
+    if len(grid) == 0:
+        return pd.Series([], index=grid, name="target_active_at_1h", dtype=int)
+
+    prepped = _guard_snapshot_and_prepare_arrays(grid, alerts_df, snapshot_time_utc)
+    if prepped is None:
+        return pd.Series(0, index=grid, name="target_active_at_1h", dtype=int)
+
+    _, grid_next_ns, starts_ns, _, prefix_max_fin = prepped
+    idx = np.searchsorted(starts_ns, grid_next_ns, side="right")
+    targets = np.zeros(len(grid), dtype=int)
+    valid = idx > 0
+    if np.any(valid):
+        targets[valid] = (prefix_max_fin[idx[valid] - 1] > grid_next_ns[valid]).astype(int)
+
+    return pd.Series(targets, index=grid, name="target_active_at_1h", dtype=int)
 
 
 def split_time_series(

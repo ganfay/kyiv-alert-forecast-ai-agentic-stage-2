@@ -10,6 +10,7 @@ from src.data.grid import (
     TEST_START,
     TRAIN_START,
     VAL_START,
+    compute_continuation_target,
     compute_target,
     make_hourly_grid,
     split_time_series,
@@ -17,6 +18,7 @@ from src.data.grid import (
 from src.data.parser import (
     NEIGHBOR_REGIONS,
     parse_kyiv_digital_html,
+    parse_volunteer_neighbor_alerts,
     parse_volunteer_neighbor_starts,
 )
 
@@ -176,3 +178,62 @@ def test_grid_partition_integrity():
 
     assert test.index.min() == TEST_START
     assert test.index.max() == TEST_END - pd.Timedelta(hours=1)
+
+
+def test_parse_volunteer_neighbor_alerts_masks_naive_ends(tmp_path: Path):
+    """naive=True synthetic finished_at must be masked to NaT while naive=False is preserved."""
+    csv_path = tmp_path / "volunteer_alerts.csv"
+    csv_path.write_text(
+        "region,started_at,finished_at,naive\n"
+        "Сумська область,2026-08-01 12:00:00+00:00,2026-08-01 12:30:00+00:00,True\n"
+        "Київська область,2026-08-01 11:00:00+00:00,2026-08-01 13:15:00+00:00,False\n",
+        encoding="utf-8",
+    )
+    alerts = parse_volunteer_neighbor_alerts(csv_path)
+    assert list(alerts.columns) == ["region", "started_at", "finished_at", "naive"]
+    assert len(alerts) == 2
+    # Row 0: Київська (naive=False) keeps finished_at
+    assert alerts.loc[0, "naive"] == False
+    assert alerts.loc[0, "finished_at"] == pd.Timestamp("2026-08-01 13:15:00", tz="UTC")
+    # Row 1: Сумська (naive=True) has finished_at masked to NaT
+    assert alerts.loc[1, "naive"] == True
+    assert pd.isna(alerts.loc[1, "finished_at"])
+
+
+def test_compute_continuation_target_accuracy_and_snapshot_guard():
+    """Y^cont_T must equal 1 iff an alert is active right at T + 1h."""
+    alerts = pd.DataFrame(
+        [
+            {
+                "started_at": pd.Timestamp("2026-08-01 10:00:00", tz="UTC"),
+                "finished_at": pd.Timestamp("2026-08-01 12:30:00", tz="UTC"),
+            },
+            {
+                "started_at": pd.Timestamp("2026-08-01 14:00:00", tz="UTC"),
+                "finished_at": pd.NaT,
+            },
+        ]
+    )
+    snap_ts = pd.Timestamp("2026-08-01 15:00:00", tz="UTC")
+    grid = make_hourly_grid(
+        pd.Timestamp("2026-08-01 10:00:00", tz="UTC"),
+        pd.Timestamp("2026-08-01 15:00:00", tz="UTC"),
+    )
+    y_cont = compute_continuation_target(grid, alerts, snapshot_time_utc=snap_ts)
+    # T=10:00 -> T+1h=11:00 (active in 10:00-12:30) -> 1
+    assert y_cont.loc[pd.Timestamp("2026-08-01 10:00:00", tz="UTC")] == 1
+    # T=11:00 -> T+1h=12:00 (active in 10:00-12:30) -> 1
+    assert y_cont.loc[pd.Timestamp("2026-08-01 11:00:00", tz="UTC")] == 1
+    # T=12:00 -> T+1h=13:00 (ended at 12:30) -> 0
+    assert y_cont.loc[pd.Timestamp("2026-08-01 12:00:00", tz="UTC")] == 0
+    # T=13:00 -> T+1h=14:00 (second alert starts right at 14:00) -> 1
+    assert y_cont.loc[pd.Timestamp("2026-08-01 13:00:00", tz="UTC")] == 1
+    # T=14:00 -> T+1h=15:00 (NaT ongoing) -> 1
+    assert y_cont.loc[pd.Timestamp("2026-08-01 14:00:00", tz="UTC")] == 1
+
+    bad_grid = make_hourly_grid(
+        pd.Timestamp("2026-08-01 14:00:00", tz="UTC"),
+        pd.Timestamp("2026-08-01 17:00:00", tz="UTC"),
+    )
+    with pytest.raises(ValueError, match="snapshot"):
+        compute_continuation_target(bad_grid, alerts, snapshot_time_utc=snap_ts)

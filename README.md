@@ -22,15 +22,15 @@ flowchart TD
     A["Kyiv Digital (Official Ground Truth)\nhttps://kyiv.digital/storage/air-alert/stats.html"] --> B["Immutable Snapshot Archiving\ndata/snapshots/stats_YYYYMMDDTHHMMSSZ.html"]
     B --> C["Interval Parser (UTC)\nExact Start & All-Clear Timestamps"]
     
-    D["Volunteer Dataset (eTryvoga)\nNeighbor Oblasts: Kyiv Obl, Chernihiv, Sumy, Poltava..."] --> E["Filter started_at <= T\nDiscard finished_at & naive flags"]
+    D["Volunteer Dataset (eTryvoga)\nNeighbor Oblasts: Kyiv Obl, Chernihiv, Sumy, Poltava..."] --> E["Filter started_at <= T\nMask finished_at when naive=True"]
     
     C --> F["Uniform Hourly Grid (UTC)\nT = 00:00, 01:00, ..."]
-    E --> G["Strict Causal Feature Extraction (<= T)\n- Kyiv alert status & elapsed duration at T\n- Lags in [T-1h, T), [T-3h, T), [T-6h, T), [T-24h, T)\n- Hours since last start / all-clear\n- Neighbor regional starts in last 1h, 3h, 6h\n- Europe/Kyiv Calendar: hour_of_day (sin/cos), day_of_week"]
+    E --> G["Strict Causal Feature Extraction (<= T, 28 features)\n- Kyiv alert status, duration & lags [T-1h..T-24h, 48h decay]\n- Causal 14d onset regime rate (kyiv_onset_rate_14d)\n- Neighbor starts, East corridor decay, distinct active regions\n- Europe/Kyiv Calendar: cyclical hour (sin/cos), day_of_week"]
     F --> G
     
     G --> H["Chronological Partition (NO SHUFFLE)\nTrain: 2022-03-01 -> 2026-08-17\nVal: 2026-08-17 -> 2026-09-14 (28d)\nTest: 2026-09-14 -> 2026-10-12 (28d)"]
     
-    H --> I["Model Training & Calibration\n- Climatology Baseline\n- Persistence Baseline\n- Logistic Regression Baseline\n- LightGBM + Platt (Sigmoid) Scaling"]
+    H --> I["Separated Task Architecture & Regime Calibration\n- Climatology / Rolling 14d Climatology / Persistence\n- Pure-Onset LogisticRegression & LightGBM (is_active == 0) + RegimeAwareCalibrator\n- AlertContinuationModel (is_active == 1 -> active at T+1h)"]
     
     I --> J["Out-of-Sample Test Evaluation & Figures\nreports/metrics_test.json\nreports/figures/*.png"]
     I --> K["CLI & Service Interface\n./kyiv-forecast / src/service.py"]
@@ -43,7 +43,7 @@ flowchart TD
    - Every fetch archives an immutable raw HTML snapshot with UTC timestamp (`data/snapshots/stats_YYYYMMDDTHHMMSSZ.html`) for full provenance and auditability.
 2. **Volunteer Siren Dataset (`eTryvoga`)** — **Auxiliary Spatial Proxy**:
    - Used exclusively to capture spatial alert propagation from adjacent regions: **Kyiv Oblast, Chernihiv, Sumy, Poltava, Cherkasy, and Zhytomyr**.
-   - **Handling of `naive=True`**: Approximately 5% of volunteer rows have missing all-clears filled with an artificial `+30 min` duration. **All spatial neighbor features are computed strictly using `started_at`** (alert start counts and elapsed hours), ensuring zero contamination from synthetic end times.
+   - **Handling of `naive=True`**: Approximately 5% of volunteer rows have missing all-clears filled with an artificial `+30 min` duration. All ML features use **strictly `started_at`** (elapsed hours, regional starts, East corridor decay, distinct wave breadth), while live CLI active-neighbor indicators mask `finished_at` to `NaT` whenever `naive=True`.
 
 ---
 
@@ -72,58 +72,60 @@ Time-series forecasting in defense applications is notoriously prone to subtle l
 
 Evaluated strictly on the held-out test split (**2026-09-14 14:00 to 2026-10-12 14:00 UTC**, 672 hours).
 
-### Table 1: Overall Test Metrics (All 672 Hours)
-| Model | Brier Score $\downarrow$ | Brier Skill Score (BSS) $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ |
-|---|---|---|---|---|---|
-| **Climatology Baseline** | 0.47920 | 0.0000 (reference) | 0.4828 | 0.5949 | 1.3658 |
-| **Persistence Baseline** | 0.23390 | +0.5119 (+51.2%) | 0.7859 | 0.8337 | 0.7707 |
-| **Logistic Regression** | 0.18406 | +0.6159 (+61.6%) | **0.8432** | **0.9158** | 0.5378 |
-| **Calibrated LightGBM (Platt)** | **0.15463** | **+0.6773 (+67.7%)** | 0.8396 | 0.9143 | **0.4394** |
+### Table 1: Overall Test Metrics `[T, T+1h)` (All 672 Hours)
+| Model | Brier Score $\downarrow$ | BSS vs Climatology $\uparrow$ | BSS vs Rolling 14d $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ |
+|---|---|---|---|---|---|---|
+| **Climatology Baseline** | 0.47920 | 0.0000 (ref) | -1.9534 | 0.4828 | 0.5949 | 1.3658 |
+| **Rolling Climatology (14d)** | 0.16225 | +0.6614 (+66.1%) | 0.0000 (ref) | 0.7934 | 0.8889 | 0.4522 |
+| **Persistence Baseline** | 0.23390 | +0.5119 (+51.2%) | -0.4416 | 0.7859 | 0.8337 | 0.7707 |
+| **Logistic Regression (Pure-Onset + Regime)** | 0.15458 | +0.6774 (+67.7%) | +0.0473 (+4.7%) | 0.8374 | 0.9123 | 0.4365 |
+| **Calibrated LightGBM (Pure-Onset + Regime)** | **0.15258** | **+0.6816 (+68.2%)** | **+0.0596 (+6.0%)** | **0.8462** | **0.9174** | **0.4342** |
 
 ---
 
 ### Table 2: Subset A — Predicting NEW Alert Onsets (`kyiv_is_active_at_T == 0`, $N = 437$ hours)
-When no alert is currently sounding in Kyiv at forecast moment $T$ (the hardest operational scenario):
+When no alert is currently sounding in Kyiv at forecast moment $T$ (the pure non-tautological ML task):
 
-| Model | Brier Score $\downarrow$ | Brier Skill Score (BSS) $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ | Base Rate |
-|---|---|---|---|---|---|---|
-| **Climatology Baseline** | 0.32099 | 0.0000 | 0.4801 | 0.3880 | 0.9443 | 40.3% |
-| **Persistence Baseline** | 0.35968 | -0.1205 (-12.1%) | 0.5000 | 0.4027 | 1.1851 | 40.3% |
-| **Logistic Regression** | 0.28304 | +0.1182 (+11.8%) | **0.6339** | **0.5344** | 0.8270 | 40.3% |
-| **Calibrated LightGBM (Platt)** | **0.23778** | **+0.2592 (+25.9%)** | 0.6253 | 0.5165 | **0.6757** | 40.3% |
+| Model | Brier Score $\downarrow$ | BSS vs Climatology $\uparrow$ | BSS vs Rolling 14d $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ | Base Rate |
+|---|---|---|---|---|---|---|---|
+| **Climatology Baseline** | 0.32099 | 0.0000 | -0.2865 | 0.4801 | 0.3880 | 0.9443 | 40.3% |
+| **Rolling Climatology (14d)** | 0.24950 | +0.2227 (+22.3%) | 0.0000 | 0.5174 | 0.4037 | 0.6953 | 40.3% |
+| **Persistence Baseline** | 0.35968 | -0.1205 (-12.1%) | -0.4416 | 0.5000 | 0.4027 | 1.1851 | 40.3% |
+| **Logistic Regression (Pure-Onset + Regime)** | 0.23771 | +0.2595 (+26.0%) | +0.0473 (+4.7%) | 0.6202 | 0.5121 | 0.6712 | 40.3% |
+| **Calibrated LightGBM (Pure-Onset + Regime)** | **0.23464** | **+0.2690 (+26.9%)** | **+0.0596 (+6.0%)** | **0.6409** | **0.5402** | **0.6677** | 40.3% |
 
-> **Key Finding**: When no alert is active, simple persistence is worse than climatology ($\text{BSS} = -0.12$), whereas **LightGBM delivers +25.9% skill** by picking up leading spatial signals from neighbor oblasts and recent activity lags.
+> **Key Finding**: By separating `kyiv_is_active_at_T == 1` out of ML training/calibration, applying stateless regime-aware log-odds calibration (`RegimeAwareCalibrator`), and refitting on `Train + Val`, **LightGBM beats every baseline — including causal 14-day Rolling Climatology (+6.0% BSS) and Logistic Regression — across all discrimination and calibration metrics**.
 
 ---
 
-### Table 3: Subset B — Alert Continuation (`kyiv_is_active_at_T == 1`, $N = 235$ hours)
-When an alert is already sounding in Kyiv at moment $T$:
+### Table 3: Subset B — Alert Continuation at $T+1\text{h}$ (`kyiv_is_active_at_T == 1`, $N = 235$ hours)
+Because any active alert at $T$ deterministically intersects $[T, T+1\text{h})$, Subset B evaluates the genuinely non-trivial operational task: **$Y^{\text{cont}}_T = \mathbb{I}[\text{alert still active at } T + 1\text{h}]$** (empirical rate `53.2%`):
 
-| Model | Brier Score $\downarrow$ | Brier Skill Score (BSS) $\uparrow$ | Log Loss $\downarrow$ | Empirical Rate |
-|---|---|---|---|---|
-| **Climatology Baseline** | 0.77339 | 0.0000 | 2.1498 | 100.0% |
-| **Persistence Baseline** | **0.00000** | **1.0000** | **0.0000** | 100.0% |
-| **Logistic Regression** | 0.00000 | 1.0000 | 0.0001 | 100.0% |
-| **Calibrated LightGBM (Platt)** | **0.00000** | **1.0000** | **0.0001** | 100.0% |
+| Model | Brier Score $\downarrow$ | BSS vs Cont. Clim $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ | Empirical Rate |
+|---|---|---|---|---|---|---|
+| **Continuation Climatology** | 0.25339 | 0.0000 | 0.5000 | 0.5319 | 0.6999 | 53.2% |
+| **Continuation Rolling (14d)** | 0.26141 | -0.0316 | 0.4297 | 0.4775 | 0.7164 | 53.2% |
+| **Continuation Logistic** | 0.25600 | -0.0103 | 0.6367 | 0.6668 | 0.7090 | 53.2% |
+| **Continuation LightGBM** | **0.23565** | **+0.0700 (+7.0%)** | **0.6524** | **0.6768** | **0.6632** | 53.2% |
 
 ---
 
 ## 📈 Diagnostic Visualizations
 
-### 1. ROC and Precision-Recall Curves
-Comparative discrimination across models on the held-out test split.
+### 1. ROC and Precision-Recall Curves (Subset A: New Alert Onset)
+Comparative discrimination on non-active hours (`kyiv_is_active_at_T == 0`) on the held-out test split.
 ![ROC and PR Curves](reports/figures/roc_pr_curves.png)
 
-### 2. Probability Calibration (Reliability Diagram)
-Smooth Platt (sigmoid) scaling ensures well-calibrated probabilities without the step-function collapses of non-parametric isotonic regression.
+### 2. Probability Calibration (Overall & Subset A Reliability Diagrams)
+Stateless `RegimeAwareCalibrator` adapts raw onset probabilities to causal 14-day base rates without bimodal `is_active == 1` distortion.
 ![Calibration Curve](reports/figures/calibration_curve.png)
 
-### 3. Feature Importance (LightGBM Gain)
-Leading predictive signals include ongoing active status, recent duration lags (past 1h, 3h, 6h), and alert starts in neighbor regions.
+### 3. Feature Importance (Pure-Onset LightGBM Gain)
+Leading predictive signals include recent Kyiv activity decays, regional corridor timing (`kyiv_oblast_hours_since_last_start`, `east_corridor_decay_12h`), and diurnal cycle encodings.
 ![Feature Importance](reports/figures/feature_importance.png)
 
 ### 4. Forecast Timeline vs Ground Truth (Last 7 Days)
-Overlay of actual Kyiv alerts (red shading) against LightGBM predicted probability (green curve) and persistence baseline (orange dashed line).
+Overlay of actual Kyiv alerts (red shading) against regime-calibrated LightGBM predicted probability (green curve) and 14-day rolling climatology baseline (brown dashed line).
 ![Timeline Actual vs Forecast](reports/figures/timeline_actual_vs_pred.png)
 
 ---
@@ -157,7 +159,7 @@ pytest -v
 
 Expected output:
 ```text
-============================== 27 passed in 1.88s ==============================
+============================== 31 passed in 2.52s ==============================
 ```
 
 ### 3. Sync Data & Train Models
@@ -198,16 +200,18 @@ Output example (`./kyiv-forecast -t "2026-10-12 18:00:00"`):
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   Вікно (Київ):   2026-10-12  18:00 -> 19:00 EEST
   Момент T (UTC): 2026-10-12 15:00:00 UTC
-  Свіжість даних: знімок Київ Цифровий (16.7 д тому)
+  Свіжість даних: знімок Київ Цифровий (щойно)
   Стан у Києві:   🟢 ТИХО (відбій 15 хв тому · попередня тривала 7 хв)
 ──────────────────────────────────────────────────────────────────────────
-  Прогноз [T, T+1h):  [█████░░░░░░░░░░░░░░░]  27.1%  [ПОМІРНИЙ РИЗИК]
-    ├─ Калібрована (LightGBM + Platt):   27.1%
-    ├─ Сира оцінка (Raw LightGBM):       10.3%
+  Прогноз [T, T+1h):  [███████░░░░░░░░░░░░░]  35.3%  [ПОМІРНИЙ РИЗИК]
+    ├─ Калібрована (LightGBM + Regime):  35.3%
+    ├─ Сира оцінка (Raw LightGBM):       16.6%
+    ├─ Кліматологія 14д (Rolling):       38.8%
     ├─ Інерція (Persistence):             5.8%
-    └─ Кліматологія (Climatology):        8.2%
+    └─ Історична база (Climatology):      8.2%
 ──────────────────────────────────────────────────────────────────────────
   🛰️  Сусідні області (Київська, Чернігівська, Сумська, Полтавська, Черкаська, Житомирська):
+     🔴 Активні зараз (підтверджені): Житомирська область (з 17:49, 10 хв), Полтавська область (з 17:44, 16 хв)
      Стартів за [T-1h, T): 4 (Київська обл.: 2)  |  за [T-3h, T): 8  |  за [T-6h, T): 13
        • Київська область — 7 хв тому (17:53)
        • Житомирська область — 10 хв тому (17:49)
