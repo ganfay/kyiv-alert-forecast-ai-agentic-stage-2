@@ -1,13 +1,15 @@
 """Parsers for Kyiv Digital alerts and volunteer regional datasets."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
-from typing import List, Union
+from typing import List, Optional, Union
 import zoneinfo
 from bs4 import BeautifulSoup
 import pandas as pd
+
+from src.data.fetcher import parse_snapshot_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,76 @@ NEIGHBOR_REGIONS: List[str] = [
     "Житомирська область",
 ]
 
+_TIME_REGEX = re.compile(r"(\d{2}):(\d{2})\s+(\d{2})\.(\d{2})\.(\d{2})")
+_DAYS_REGEX = re.compile(r"(\d+)\s*(?:дн\w*|день|доб\w*|діб)")
+_HOURS_REGEX = re.compile(r"(\d+)\s*год\w*")
+_MINS_REGEX = re.compile(r"(\d+)\s*хв\w*")
+_SECS_REGEX = re.compile(r"(\d+)\s*сек\w*")
+
+
+def _parse_kd_duration_seconds(text: str) -> Optional[float]:
+    """Parse Ukrainian duration string from Kyiv Digital HTML into seconds."""
+    if not text:
+        return None
+    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    if not normalized:
+        return None
+
+    total = 0.0
+    matched = False
+    for regex, mult in (
+        (_DAYS_REGEX, 86400.0),
+        (_HOURS_REGEX, 3600.0),
+        (_MINS_REGEX, 60.0),
+        (_SECS_REGEX, 1.0),
+    ):
+        for m in regex.finditer(normalized):
+            total += int(m.group(1)) * mult
+            matched = True
+
+    return total if matched else None
+
+
+def _resolve_kyiv_utc(
+    dt_naive: datetime,
+    min_utc: Optional[datetime] = None,
+    start_utc: Optional[datetime] = None,
+    expected_dur_sec: Optional[float] = None,
+) -> datetime:
+    """Resolve naive Europe/Kyiv wall-clock datetime to UTC, handling DST folds."""
+    u0 = dt_naive.replace(tzinfo=KYIV_TZ, fold=0).astimezone(UTC_TZ)
+    u1 = dt_naive.replace(tzinfo=KYIV_TZ, fold=1).astimezone(UTC_TZ)
+    if u0 == u1:
+        return u0
+
+    if start_utc is not None and expected_dur_sec is not None:
+        candidates = [u for u in (u0, u1) if u >= start_utc]
+        if not candidates:
+            candidates = [u1]
+        return min(
+            candidates,
+            key=lambda u: abs((u - start_utc).total_seconds() - expected_dur_sec),
+        )
+
+    if min_utc is not None and u0 < min_utc <= u1:
+        return u1
+
+    return u0
+
+
+def _is_existing_file_path(html_source: Union[str, Path]) -> bool:
+    """Safely test whether html_source refers to an existing file path."""
+    if isinstance(html_source, Path):
+        return True
+    if not isinstance(html_source, str):
+        return False
+    if len(html_source) >= 240 or "\n" in html_source or "<" in html_source:
+        return False
+    try:
+        return Path(html_source).exists()
+    except OSError:
+        return False
+
 
 def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
     """Parse Kyiv Digital HTML into a structured DataFrame of alert intervals in UTC.
@@ -33,9 +105,13 @@ def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
         duration_minutes: float (np.nan if ongoing)
 
     Sorted strictly ascending by started_at.
+    When loaded from a snapshot file, stores ``df.attrs["snapshot_time_utc"]``.
     """
-    if isinstance(html_source, Path) or (isinstance(html_source, str) and "\n" not in html_source and Path(html_source).exists()):
-        html_content = Path(html_source).read_text(encoding="utf-8")
+    snapshot_ts: Optional[datetime] = None
+    if _is_existing_file_path(html_source):
+        path_obj = Path(html_source)
+        html_content = path_obj.read_text(encoding="utf-8")
+        snapshot_ts = parse_snapshot_timestamp(path_obj)
     else:
         html_content = str(html_source)
 
@@ -50,78 +126,111 @@ def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
     # Table rows format:
     # <td>17:45 12.10.26</td> <td>🟢 Відбій тривоги</td> <td> 7 хвилин </td>
     # <td>17:38 12.10.26</td> <td>🔴 Повітряна тривога!</td> <td></td>
-    time_regex = re.compile(r"(\d{2}):(\d{2})\s+(\d{2})\.(\d{2})\.(\d{2})")
-
     for tr in rows:
         tds = tr.find_all("td")
         if len(tds) < 2:
             continue
         time_text = tds[0].get_text(strip=True)
         type_text = tds[1].get_text(strip=True)
+        dur_text = tds[2].get_text(strip=True) if len(tds) >= 3 else ""
 
-        m = time_regex.match(time_text)
+        m = _TIME_REGEX.match(time_text)
         if not m:
             continue
         hh, mm, dd, month, yy = map(int, m.groups())
         year = 2000 + yy
+        dt_naive = datetime(year, month, dd, hh, mm)
 
-        dt_kyiv = datetime(year, month, dd, hh, mm, tzinfo=KYIV_TZ)
-        dt_utc = dt_kyiv.astimezone(UTC_TZ)
-
-        raw_events.append({
-            "dt_utc": dt_utc,
-            "is_start": "Повітряна тривога" in type_text,
-            "is_end": "Відбій" in type_text,
-        })
+        raw_events.append(
+            {
+                "dt_naive": dt_naive,
+                "is_start": "Повітряна тривога" in type_text,
+                "is_end": "Відбій" in type_text,
+                "dur_sec": _parse_kd_duration_seconds(dur_text),
+            }
+        )
 
     # Rows in HTML are in reverse chronological order (newest first).
     # Reverse to process chronologically:
     events_chrono = list(reversed(raw_events))
 
     intervals = []
-    current_start = None
+    current_start_utc: Optional[datetime] = None
+    last_event_utc: Optional[datetime] = None
 
     for ev in events_chrono:
         if ev["is_start"]:
-            if current_start is not None:
+            start_utc = _resolve_kyiv_utc(ev["dt_naive"], min_utc=last_event_utc)
+            if current_start_utc is not None:
+                if start_utc <= current_start_utc:
+                    # Skip duplicate consecutive start at the same or earlier minute
+                    continue
                 # Previous start was not closed by an explicit all-clear.
-                # Cap it at min(ev.dt_utc, current_start + 4h) to avoid multi-month span.
-                cap_end = min(ev["dt_utc"], current_start["dt_utc"] + pd.Timedelta(hours=4))
-                dur = (cap_end - current_start["dt_utc"]).total_seconds() / 60.0
-                intervals.append({
-                    "started_at": current_start["dt_utc"],
-                    "finished_at": cap_end,
-                    "duration_minutes": dur,
-                })
-            current_start = ev
+                # Cap at min(next_start, current_start + 4h) to avoid multi-month span.
+                cap_end = min(start_utc, current_start_utc + timedelta(hours=4))
+                dur = (cap_end - current_start_utc).total_seconds() / 60.0
+                intervals.append(
+                    {
+                        "started_at": current_start_utc,
+                        "finished_at": cap_end,
+                        "duration_minutes": dur,
+                    }
+                )
+            current_start_utc = start_utc
+            last_event_utc = start_utc
         elif ev["is_end"]:
-            if current_start is not None:
-                dur = (ev["dt_utc"] - current_start["dt_utc"]).total_seconds() / 60.0
-                intervals.append({
-                    "started_at": current_start["dt_utc"],
-                    "finished_at": ev["dt_utc"],
-                    "duration_minutes": dur,
-                })
-                current_start = None
+            if current_start_utc is not None:
+                end_utc = _resolve_kyiv_utc(
+                    ev["dt_naive"],
+                    min_utc=current_start_utc,
+                    start_utc=current_start_utc,
+                    expected_dur_sec=ev["dur_sec"],
+                )
+                if end_utc <= current_start_utc:
+                    # Sub-minute alert where HTML start and all-clear share the same HH:MM
+                    sub_sec = (
+                        ev["dur_sec"]
+                        if (ev["dur_sec"] is not None and 0.0 < ev["dur_sec"] < 120.0)
+                        else 30.0
+                    )
+                    end_utc = current_start_utc + timedelta(seconds=sub_sec)
+
+                dur = (end_utc - current_start_utc).total_seconds() / 60.0
+                intervals.append(
+                    {
+                        "started_at": current_start_utc,
+                        "finished_at": end_utc,
+                        "duration_minutes": dur,
+                    }
+                )
+                last_event_utc = end_utc
+                current_start_utc = None
 
     # If the alert is currently active at the newest moment:
-    if current_start is not None:
-        intervals.append({
-            "started_at": current_start["dt_utc"],
-            "finished_at": pd.NaT,
-            "duration_minutes": float("nan"),
-        })
+    if current_start_utc is not None:
+        intervals.append(
+            {
+                "started_at": current_start_utc,
+                "finished_at": pd.NaT,
+                "duration_minutes": float("nan"),
+            }
+        )
 
-    df = pd.DataFrame(intervals)
-    if df.empty:
-        return pd.DataFrame(columns=["started_at", "finished_at", "duration_minutes"])
+    if not intervals:
+        df = pd.DataFrame(columns=["started_at", "finished_at", "duration_minutes"])
+        df["started_at"] = pd.to_datetime(df["started_at"], utc=True).dt.as_unit("ns")
+        df["finished_at"] = pd.to_datetime(df["finished_at"], utc=True).dt.as_unit("ns")
+        df["duration_minutes"] = df["duration_minutes"].astype(float)
+    else:
+        df = pd.DataFrame(intervals)
+        df["started_at"] = pd.to_datetime(df["started_at"], utc=True).dt.as_unit("ns")
+        df["finished_at"] = pd.to_datetime(df["finished_at"], utc=True).dt.as_unit("ns")
+        df["duration_minutes"] = df["duration_minutes"].astype(float)
+        df = df.sort_values("started_at").reset_index(drop=True)
 
-    df["started_at"] = pd.to_datetime(df["started_at"], utc=True)
-    df["finished_at"] = pd.to_datetime(df["finished_at"], utc=True)
-    df["duration_minutes"] = df["duration_minutes"].astype(float)
+    if snapshot_ts is not None:
+        df.attrs["snapshot_time_utc"] = pd.Timestamp(snapshot_ts).as_unit("ns")
 
-    # Sort and reset index
-    df = df.sort_values("started_at").reset_index(drop=True)
     return df
 
 
@@ -144,7 +253,7 @@ def parse_volunteer_neighbor_starts(
 
     # Filter to requested neighbor regions
     df = df[df["region"].isin(regions)].copy()
-    df["started_at"] = pd.to_datetime(df["started_at"], utc=True)
+    df["started_at"] = pd.to_datetime(df["started_at"], utc=True).dt.as_unit("ns")
     df = df[["region", "started_at"]].dropna(subset=["started_at"])
     df = df.sort_values("started_at").reset_index(drop=True)
     return df

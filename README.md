@@ -19,7 +19,7 @@ Given an arbitrary forecast moment $T$:
 
 ```mermaid
 flowchart TD
-    A["Kyiv Digital (Official Ground Truth)\nhttps://kyiv.digital/storage/air-alert/stats.html"] --> B["Immutable Snapshot Archiving\ndata/snapshots/stats_YYYYMMDD_HHMMSSZ.html"]
+    A["Kyiv Digital (Official Ground Truth)\nhttps://kyiv.digital/storage/air-alert/stats.html"] --> B["Immutable Snapshot Archiving\ndata/snapshots/stats_YYYYMMDDTHHMMSSZ.html"]
     B --> C["Interval Parser (UTC)\nExact Start & All-Clear Timestamps"]
     
     D["Volunteer Dataset (eTryvoga)\nNeighbor Oblasts: Kyiv Obl, Chernihiv, Sumy, Poltava..."] --> E["Filter started_at <= T\nDiscard finished_at & naive flags"]
@@ -33,14 +33,14 @@ flowchart TD
     H --> I["Model Training & Calibration\n- Climatology Baseline\n- Persistence Baseline\n- Logistic Regression Baseline\n- LightGBM + Platt (Sigmoid) Scaling"]
     
     I --> J["Out-of-Sample Test Evaluation & Figures\nreports/metrics_test.json\nreports/figures/*.png"]
-    I --> K["CLI Interface\npython src/predict.py --timestamp T"]
+    I --> K["CLI & Service Interface\n./kyiv-forecast / src/service.py"]
 ```
 
 ### Data Sources
 1. **Kyiv Digital («Київ Цифровий»)** — **Primary Ground Truth**:
    - Official municipal emergency notification service for Kyiv City.
    - Parsed from public records (`https://kyiv.digital/storage/air-alert/stats.html`), providing complete alert start and all-clear timestamps from 25 February 2022 to the current day.
-   - Every fetch archives an immutable raw HTML snapshot with UTC timestamp (`data/snapshots/stats_YYYYMMDD_HHMMSSZ.html`) for full provenance and auditability.
+   - Every fetch archives an immutable raw HTML snapshot with UTC timestamp (`data/snapshots/stats_YYYYMMDDTHHMMSSZ.html`) for full provenance and auditability.
 2. **Volunteer Siren Dataset (`eTryvoga`)** — **Auxiliary Spatial Proxy**:
    - Used exclusively to capture spatial alert propagation from adjacent regions: **Kyiv Oblast, Chernihiv, Sumy, Poltava, Cherkasy, and Zhytomyr**.
    - **Handling of `naive=True`**: Approximately 5% of volunteer rows have missing all-clears filled with an artificial `+30 min` duration. **All spatial neighbor features are computed strictly using `started_at`** (alert start counts and elapsed hours), ensuring zero contamination from synthetic end times.
@@ -77,8 +77,8 @@ Evaluated strictly on the held-out test split (**2026-09-14 14:00 to 2026-10-12 
 |---|---|---|---|---|---|
 | **Climatology Baseline** | 0.47920 | 0.0000 (reference) | 0.4828 | 0.5949 | 1.3658 |
 | **Persistence Baseline** | 0.23390 | +0.5119 (+51.2%) | 0.7859 | 0.8337 | 0.7707 |
-| **Logistic Regression** | 0.19142 | +0.6005 (+60.1%) | **0.8446** | **0.9168** | 0.5626 |
-| **Calibrated LightGBM (Platt)** | **0.15689** | **+0.6726 (+67.3%)** | 0.8388 | 0.9143 | **0.4480** |
+| **Logistic Regression** | 0.18406 | +0.6159 (+61.6%) | **0.8432** | **0.9158** | 0.5378 |
+| **Calibrated LightGBM (Platt)** | **0.15463** | **+0.6773 (+67.7%)** | 0.8396 | 0.9143 | **0.4394** |
 
 ---
 
@@ -89,10 +89,10 @@ When no alert is currently sounding in Kyiv at forecast moment $T$ (the hardest 
 |---|---|---|---|---|---|---|
 | **Climatology Baseline** | 0.32099 | 0.0000 | 0.4801 | 0.3880 | 0.9443 | 40.3% |
 | **Persistence Baseline** | 0.35968 | -0.1205 (-12.1%) | 0.5000 | 0.4027 | 1.1851 | 40.3% |
-| **Logistic Regression** | 0.29435 | +0.0830 (+8.3%) | **0.6372** | **0.5392** | 0.8651 | 40.3% |
-| **Calibrated LightGBM (Platt)** | **0.24126** | **+0.2484 (+24.8%)** | 0.6237 | 0.5092 | **0.6889** | 40.3% |
+| **Logistic Regression** | 0.28304 | +0.1182 (+11.8%) | **0.6339** | **0.5344** | 0.8270 | 40.3% |
+| **Calibrated LightGBM (Platt)** | **0.23778** | **+0.2592 (+25.9%)** | 0.6253 | 0.5165 | **0.6757** | 40.3% |
 
-> **Key Finding**: When no alert is active, simple persistence is worse than climatology ($\text{BSS} = -0.12$), whereas **LightGBM delivers +24.8% skill** by picking up leading spatial signals from neighbor oblasts and recent activity lags.
+> **Key Finding**: When no alert is active, simple persistence is worse than climatology ($\text{BSS} = -0.12$), whereas **LightGBM delivers +25.9% skill** by picking up leading spatial signals from neighbor oblasts and recent activity lags.
 
 ---
 
@@ -103,7 +103,7 @@ When an alert is already sounding in Kyiv at moment $T$:
 |---|---|---|---|---|
 | **Climatology Baseline** | 0.77339 | 0.0000 | 2.1498 | 100.0% |
 | **Persistence Baseline** | **0.00000** | **1.0000** | **0.0000** | 100.0% |
-| **Logistic Regression** | 0.00000 | 1.0000 | 0.0002 | 100.0% |
+| **Logistic Regression** | 0.00000 | 1.0000 | 0.0001 | 100.0% |
 | **Calibrated LightGBM (Platt)** | **0.00000** | **1.0000** | **0.0001** | 100.0% |
 
 ---
@@ -147,7 +147,9 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Run Tests (Zero Leakage & Timezone Integrity)
+### 2. Run Tests (Offline, Zero Data Required)
+
+All tests run cleanly on a fresh clone with zero pre-downloaded data files:
 
 ```bash
 pytest -v
@@ -155,51 +157,71 @@ pytest -v
 
 Expected output:
 ```text
-============================== 14 passed in 1.42s ==============================
+============================== 27 passed in 1.88s ==============================
 ```
 
-### 3. Re-train Models & Run Full Evaluation
+### 3. Sync Data & Train Models
+
+Raw datasets (`data/`) and trained weights (`reports/models/`) are excluded from Git and synced on demand:
 
 ```bash
-python src/train_and_evaluate.py
+# Download fresh Kyiv Digital HTML & volunteer neighbor CSV, then train and evaluate
+./kyiv-forecast sync
+./kyiv-forecast train
 ```
-This trains all models, tunes LightGBM on Validation, evaluates on Test, prints terminal metrics tables, and saves all diagnostic plots to `reports/figures/`.
 
-### 4. CLI Inference (`src/predict.py`)
+You can also pass `--latest` to evaluate on the newest 28 days available in the snapshot, or run `python src/train_and_evaluate.py` directly.
 
-Query the forward $[T, T+1\text{h})$ alert probability for any arbitrary timestamp (or right now):
+### 4. CLI Usage (`./kyiv-forecast`)
+
+The `./kyiv-forecast` wrapper automatically uses `.venv` (even without activating it):
 
 ```bash
-# Specific moment in Kyiv local time
-python src/predict.py --timestamp "2026-10-12 18:00:00"
+# Forecast right now (auto-refreshes stale caches)
+./kyiv-forecast
+
+# Specific Kyiv local time, time-only today, or relative offset
+./kyiv-forecast -t "2026-10-12 18:00:00"
+./kyiv-forecast -t "18:30"
+./kyiv-forecast -t "-2h" --offline
+
+# Operational inspection commands
+./kyiv-forecast status
+./kyiv-forecast history -n 10
+./kyiv-forecast sync -f
 ```
 
-Output:
+Output example (`./kyiv-forecast -t "2026-10-12 18:00:00"`):
 ```text
-======================================================================
-🚨 KYIV AIR ALERT FORECAST [T, T+1h)
-======================================================================
- Момент прогнозу T:
-   Київський час:  2026-10-12 18:00:00 EEST
-   UTC:            2026-10-12 15:00:00 UTC
- Вікно прогнозу:   [18:00, 19:00) за Києвом
- Поточний стан у Т: 🟢 ТРИВОГИ НЕМАЄ (відбій 0.2 год тому)
-----------------------------------------------------------------------
- 🎯 ЙМОВІРНІСТЬ ТРИВОГИ В КИЄВІ (LightGBM):  75.8%
-    ├─ Калібрована (Platt / Sigmoid):         75.8%
-    └─ Сира оцінка моделі (Raw LightGBM):     36.9%
-    Інерційний бейзлайн (Persistence):        5.8%
-    Кліматологічний бейзлайн (Climatology):   8.2%
-----------------------------------------------------------------------
- 🛰️  Сусідні області (Київська, Чернігів, Суми, тощо):
-    Тривог почалось за останню 1 год: 0
-    Тривог почалось за останні 3 год: 0
-======================================================================
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚨 KYIV AIR ALERT FORECAST  [T, T+1h)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  Вікно (Київ):   2026-10-12  18:00 -> 19:00 EEST
+  Момент T (UTC): 2026-10-12 15:00:00 UTC
+  Свіжість даних: знімок Київ Цифровий (16.7 д тому)
+  Стан у Києві:   🟢 ТИХО (відбій 15 хв тому · попередня тривала 7 хв)
+──────────────────────────────────────────────────────────────────────────
+  Прогноз [T, T+1h):  [█████░░░░░░░░░░░░░░░]  27.1%  [ПОМІРНИЙ РИЗИК]
+    ├─ Калібрована (LightGBM + Platt):   27.1%
+    ├─ Сира оцінка (Raw LightGBM):       10.3%
+    ├─ Інерція (Persistence):             5.8%
+    └─ Кліматологія (Climatology):        8.2%
+──────────────────────────────────────────────────────────────────────────
+  🛰️  Сусідні області (Київська, Чернігівська, Сумська, Полтавська, Черкаська, Житомирська):
+     Стартів за [T-1h, T): 4 (Київська обл.: 2)  |  за [T-3h, T): 8  |  за [T-6h, T): 13
+       • Київська область — 7 хв тому (17:53)
+       • Житомирська область — 10 хв тому (17:49)
+       • Полтавська область — 16 хв тому (17:44)
+       • Київська область — 21 хв тому (17:38)
+       • Київська область — 1 год 37 хв тому (16:23)
+       • Київська область — 1 год 39 хв тому (16:20)
+       ... ще 2 подій за останні 3 год
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 
-JSON output for service integration:
+JSON output for bots / APIs (also compatible with `python src/predict.py --json`):
 ```bash
-python src/predict.py --json
+./kyiv-forecast -t "2026-10-12 18:00:00" --json
 ```
 
 ---

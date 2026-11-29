@@ -1,11 +1,15 @@
-"""Tests for temporal leakage prevention and strict causality."""
+"""Tests for temporal leakage prevention, strict causality, and single/matrix parity."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from src.data.grid import compute_target, make_hourly_grid
-from src.features.builder import build_feature_matrix, extract_single_timestamp_features
+from src.features.builder import (
+    MAX_DECAY_ALERT_DUR_MIN,
+    build_feature_matrix,
+    extract_single_timestamp_features,
+)
 
 
 @pytest.fixture
@@ -51,15 +55,11 @@ def sample_data():
 def test_leakage_immunity_on_future_corruption(sample_data):
     """Features for T <= T_cut must remain bit-for-bit identical when future data is corrupted."""
     kyiv_alerts, neighbor_starts = sample_data
-
-    # Cutoff point
     t_cut = pd.Timestamp("2026-08-01 20:00:00", tz="UTC")
     grid = make_hourly_grid(pd.Timestamp("2026-08-01 00:00:00", tz="UTC"), t_cut)
 
-    # 1. Original features
     feats_orig = build_feature_matrix(grid, kyiv_alerts, neighbor_starts)
 
-    # 2. Corrupt future: add 50 fake new alerts and neighbor starts AFTER t_cut
     future_fake_alerts = pd.DataFrame(
         [
             {
@@ -83,10 +83,7 @@ def test_leakage_immunity_on_future_corruption(sample_data):
     )
     corrupted_neigh = pd.concat([neighbor_starts, future_fake_neigh], ignore_index=True)
 
-    # Recompute features on the same grid <= t_cut
     feats_after_corruption = build_feature_matrix(grid, corrupted_alerts, corrupted_neigh)
-
-    # Assert exact equality
     pd.testing.assert_frame_equal(feats_orig, feats_after_corruption)
 
 
@@ -98,7 +95,6 @@ def test_leakage_immunity_when_future_truncated(sample_data):
 
     feats_full = build_feature_matrix(grid, kyiv_alerts, neighbor_starts)
 
-    # Drop everything after t_cut
     truncated_alerts = kyiv_alerts[kyiv_alerts["started_at"] <= t_cut].copy()
     truncated_neigh = neighbor_starts[neighbor_starts["started_at"] <= t_cut].copy()
 
@@ -112,7 +108,6 @@ def test_leakage_ongoing_alert_future_masking():
     grid = pd.DatetimeIndex([t])
     neigh = pd.DataFrame(columns=["region", "started_at"])
 
-    # Alert starts at 11:00. In version A, it ends at 13:00.
     alerts_a = pd.DataFrame(
         [
             {
@@ -122,8 +117,6 @@ def test_leakage_ongoing_alert_future_masking():
             }
         ]
     )
-
-    # In version B, the alert ends at 20:00 (7 hours later!).
     alerts_b = pd.DataFrame(
         [
             {
@@ -133,8 +126,6 @@ def test_leakage_ongoing_alert_future_masking():
             }
         ]
     )
-
-    # In version C, the alert is still ongoing (finished_at is NaT).
     alerts_c = pd.DataFrame(
         [
             {
@@ -149,8 +140,6 @@ def test_leakage_ongoing_alert_future_masking():
     feats_b = build_feature_matrix(grid, alerts_b, neigh)
     feats_c = build_feature_matrix(grid, alerts_c, neigh)
 
-    # At moment T = 12:00:00, all three cases MUST have identical feature values:
-    # is_active = 1, active_duration = 60 min, minutes_last_1h = 60 min.
     pd.testing.assert_frame_equal(feats_a, feats_b)
     pd.testing.assert_frame_equal(feats_a, feats_c)
 
@@ -169,31 +158,26 @@ def test_single_extractor_matches_vectorized_matrix(sample_data):
 
     mat = build_feature_matrix(grid, kyiv_alerts, neighbor_starts)
 
-    # Check 10 sample points across the timeline
-    sample_points = grid[::4]
-    for t in sample_points:
+    for t in grid[::4]:
         single = extract_single_timestamp_features(t, kyiv_alerts, neighbor_starts)
         vec = mat.loc[t].to_dict()
         for col in single:
             diff = abs(single[col] - vec[col])
-            assert diff < 1e-4, f"Feature {col} mismatch at {t}: single={single[col]}, vec={vec[col]}"
+            assert diff < 1e-11, f"Feature {col} mismatch at {t}: single={single[col]}, vec={vec[col]}"
 
 
 def test_target_strict_interval_bounds():
     """Target Y_T in [T, T+1h) must only be 1 if an alert actually intersects [T, T+1h)."""
     alerts = pd.DataFrame(
         [
-            # Alert 1: strictly before [12:00, 13:00)
             {
                 "started_at": pd.Timestamp("2026-08-01 10:00:00", tz="UTC"),
                 "finished_at": pd.Timestamp("2026-08-01 11:59:59", tz="UTC"),
             },
-            # Alert 2: strictly inside [14:00, 15:00)
             {
                 "started_at": pd.Timestamp("2026-08-01 14:15:00", tz="UTC"),
                 "finished_at": pd.Timestamp("2026-08-01 14:45:00", tz="UTC"),
             },
-            # Alert 3: strictly after [16:00, 17:00)
             {
                 "started_at": pd.Timestamp("2026-08-01 17:00:00", tz="UTC"),
                 "finished_at": pd.Timestamp("2026-08-01 18:00:00", tz="UTC"),
@@ -207,17 +191,228 @@ def test_target_strict_interval_bounds():
     )
     targets = compute_target(grid, alerts)
 
-    # T = 11:00 -> [11:00, 12:00) intersects Alert 1 (10:00-11:59:59) -> 1
     assert targets.loc[pd.Timestamp("2026-08-01 11:00:00", tz="UTC")] == 1
-    # T = 12:00 -> [12:00, 13:00) no alert -> 0
     assert targets.loc[pd.Timestamp("2026-08-01 12:00:00", tz="UTC")] == 0
-    # T = 13:00 -> [13:00, 14:00) no alert -> 0
     assert targets.loc[pd.Timestamp("2026-08-01 13:00:00", tz="UTC")] == 0
-    # T = 14:00 -> [14:00, 15:00) intersects Alert 2 (14:15-14:45) -> 1
     assert targets.loc[pd.Timestamp("2026-08-01 14:00:00", tz="UTC")] == 1
-    # T = 15:00 -> [15:00, 16:00) no alert -> 0
     assert targets.loc[pd.Timestamp("2026-08-01 15:00:00", tz="UTC")] == 0
-    # T = 16:00 -> [16:00, 17:00) does NOT intersect Alert 3 (starts at 17:00) -> 0
     assert targets.loc[pd.Timestamp("2026-08-01 16:00:00", tz="UTC")] == 0
-    # T = 17:00 -> [17:00, 18:00) intersects Alert 3 -> 1
     assert targets.loc[pd.Timestamp("2026-08-01 17:00:00", tz="UTC")] == 1
+
+
+def test_new_decay_features_immunity_to_future_bursts(sample_data):
+    """Extreme future Kyiv alerts and East corridor bursts > t_cut must not change features <= t_cut."""
+    kyiv_alerts, neighbor_starts = sample_data
+    t_cut = pd.Timestamp("2026-08-01 20:00:00", tz="UTC")
+    grid = make_hourly_grid(pd.Timestamp("2026-08-01 00:00:00", tz="UTC"), t_cut)
+
+    feats_orig = build_feature_matrix(grid, kyiv_alerts, neighbor_starts)
+
+    future_alerts = pd.concat(
+        [
+            kyiv_alerts,
+            pd.DataFrame(
+                [
+                    {
+                        "started_at": t_cut + pd.Timedelta(minutes=1),
+                        "finished_at": t_cut + pd.Timedelta(minutes=601),
+                        "duration_minutes": 600.0,
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    future_neigh = pd.concat(
+        [
+            neighbor_starts,
+            pd.DataFrame(
+                [
+                    {"region": "Чернігівська область", "started_at": t_cut + pd.Timedelta(seconds=1)},
+                    {"region": "Сумська область", "started_at": t_cut + pd.Timedelta(minutes=10)},
+                    {"region": "Полтавська область", "started_at": t_cut + pd.Timedelta(minutes=30)},
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    feats_corrupted = build_feature_matrix(grid, future_alerts, future_neigh)
+
+    new_cols = ["kyiv_duration_decay_48h", "east_corridor_decay_12h", "kyiv_last_alert_dur_decay"]
+    pd.testing.assert_frame_equal(feats_orig[new_cols], feats_corrupted[new_cols])
+    pd.testing.assert_frame_equal(feats_orig, feats_corrupted)
+
+
+def test_last_alert_dur_decay_zero_when_active_and_capped_when_quiet():
+    """Ongoing alert must yield 0.0 for kyiv_last_alert_dur_decay; quiet state applies 360m cap."""
+    t_active = pd.Timestamp("2026-08-01 12:00:00", tz="UTC")
+    t_quiet = pd.Timestamp("2026-08-01 15:00:00", tz="UTC")
+    empty_neigh = pd.DataFrame(columns=["region", "started_at"])
+
+    closed_prior = {
+        "started_at": pd.Timestamp("2026-08-01 01:00:00", tz="UTC"),
+        "finished_at": pd.Timestamp("2026-08-01 09:00:00", tz="UTC"),  # 480 min -> capped at 360
+        "duration_minutes": 480.0,
+    }
+
+    alerts_a = pd.DataFrame(
+        [
+            closed_prior,
+            {
+                "started_at": pd.Timestamp("2026-08-01 11:00:00", tz="UTC"),
+                "finished_at": pd.Timestamp("2026-08-01 12:05:00", tz="UTC"),
+                "duration_minutes": 65.0,
+            },
+        ]
+    )
+    alerts_b = pd.DataFrame(
+        [
+            closed_prior,
+            {
+                "started_at": pd.Timestamp("2026-08-01 11:00:00", tz="UTC"),
+                "finished_at": pd.Timestamp("2026-08-01 22:00:00", tz="UTC"),
+                "duration_minutes": 660.0,
+            },
+        ]
+    )
+    alerts_c = pd.DataFrame(
+        [
+            closed_prior,
+            {
+                "started_at": pd.Timestamp("2026-08-01 11:00:00", tz="UTC"),
+                "finished_at": pd.NaT,
+                "duration_minutes": np.nan,
+            },
+        ]
+    )
+
+    grid_act = pd.DatetimeIndex([t_active])
+    feats_a = build_feature_matrix(grid_act, alerts_a, empty_neigh)
+    feats_b = build_feature_matrix(grid_act, alerts_b, empty_neigh)
+    feats_c = build_feature_matrix(grid_act, alerts_c, empty_neigh)
+
+    pd.testing.assert_frame_equal(feats_a, feats_b)
+    pd.testing.assert_frame_equal(feats_a, feats_c)
+    assert feats_a.loc[t_active, "kyiv_last_alert_dur_decay"] == 0.0
+    assert extract_single_timestamp_features(t_active, alerts_a, empty_neigh)["kyiv_last_alert_dur_decay"] == 0.0
+
+    # When quiet (using only closed_prior, ended 6h ago at 09:00 -> decay factor 0.5)
+    quiet_df = pd.DataFrame([closed_prior])
+    feats_q = build_feature_matrix(pd.DatetimeIndex([t_quiet]), quiet_df, empty_neigh)
+    expected_q = MAX_DECAY_ALERT_DUR_MIN * (0.5 ** (6.0 / 6.0))
+    assert feats_q.loc[t_quiet, "kyiv_last_alert_dur_decay"] == pytest.approx(expected_q, abs=1e-11)
+    assert extract_single_timestamp_features(t_quiet, quiet_df, empty_neigh)["kyiv_last_alert_dur_decay"] == pytest.approx(
+        expected_q, abs=1e-11
+    )
+
+
+def test_east_corridor_decay_continuous_causal_window_and_region_filtering():
+    """east_corridor_decay_12h must apply continuous exponential decay in [T-12h, T) for East regions."""
+    t = pd.Timestamp("2026-08-01 18:00:00", tz="UTC")
+    grid = pd.DatetimeIndex([t])
+    empty_alerts = pd.DataFrame(columns=["started_at", "finished_at", "duration_minutes"])
+
+    t1 = pd.Timestamp("2026-08-01 17:20:00", tz="UTC")  # 40 min ago = 2/3 h
+    t2 = pd.Timestamp("2026-08-01 14:10:00", tz="UTC")  # 3h50m ago = 23/6 h
+    neigh = pd.DataFrame(
+        [
+            {"region": "Сумська область", "started_at": t1},
+            {"region": "Чернігівська область", "started_at": t2},
+            # Non-east regions -> ignored
+            {"region": "Житомирська область", "started_at": pd.Timestamp("2026-08-01 17:30:00", tz="UTC")},
+            {"region": "Черкаська область", "started_at": pd.Timestamp("2026-08-01 17:45:00", tz="UTC")},
+            # Outside [T-12h, T) -> ignored
+            {"region": "Полтавська область", "started_at": pd.Timestamp("2026-08-01 05:59:59", tz="UTC")},
+            {"region": "Полтавська область", "started_at": pd.Timestamp("2026-08-01 18:00:00", tz="UTC")},
+            {"region": "Сумська область", "started_at": pd.Timestamp("2026-08-01 18:05:00", tz="UTC")},
+        ]
+    )
+
+    mat = build_feature_matrix(grid, empty_alerts, neigh)
+    single = extract_single_timestamp_features(t, empty_alerts, neigh)
+
+    expected = (0.5 ** ((2.0 / 3.0) / 3.0)) + (0.5 ** ((23.0 / 6.0) / 3.0))
+    assert mat.loc[t, "east_corridor_decay_12h"] == pytest.approx(expected, abs=1e-11)
+    assert single["east_corridor_decay_12h"] == pytest.approx(expected, abs=1e-11)
+
+
+def test_p0_3_far_past_and_future_neighbor_events_do_not_corrupt_matrix():
+    """Neighbor events weeks before grid_start or after grid_end must not bleed across Series.shift."""
+    grid = make_hourly_grid(
+        pd.Timestamp("2026-08-01 00:00:00", tz="UTC"),
+        pd.Timestamp("2026-08-01 06:00:00", tz="UTC"),
+    )
+    empty_alerts = pd.DataFrame(columns=["started_at", "finished_at", "duration_minutes"])
+    neigh = pd.DataFrame(
+        [
+            {"region": "Київська область", "started_at": pd.Timestamp("2026-07-10 12:15:00", tz="UTC")},
+            {"region": "Сумська область", "started_at": pd.Timestamp("2026-08-01 02:30:00", tz="UTC")},
+            {"region": "Чернігівська область", "started_at": pd.Timestamp("2026-08-20 09:00:00", tz="UTC")},
+        ]
+    )
+
+    mat = build_feature_matrix(grid, empty_alerts, neigh)
+    for t in [grid[0], grid[3], grid[-1]]:
+        single = extract_single_timestamp_features(t, empty_alerts, neigh)
+        for col in single:
+            assert mat.loc[t, col] == pytest.approx(single[col], abs=1e-11)
+
+
+def test_p0_4a_exact_hour_boundary_single_equals_matrix():
+    """Neighbor starts exactly at T - 1h or T must obey [T - W, T) in both extractors."""
+    t = pd.Timestamp("2026-08-01 18:00:00", tz="UTC")
+    empty_alerts = pd.DataFrame(columns=["started_at", "finished_at", "duration_minutes"])
+    neigh = pd.DataFrame(
+        [
+            {"region": "Київська область", "started_at": pd.Timestamp("2026-08-01 17:00:00", tz="UTC")},
+            {"region": "Київська область", "started_at": pd.Timestamp("2026-08-01 18:00:00", tz="UTC")},
+        ]
+    )
+
+    mat = build_feature_matrix(pd.DatetimeIndex([t]), empty_alerts, neigh)
+    single = extract_single_timestamp_features(t, empty_alerts, neigh)
+
+    assert single["neighbor_starts_last_1h"] == 1.0
+    assert single["kyiv_oblast_starts_last_1h"] == 1.0
+    assert single["neighbor_hours_since_last_start"] == 0.0
+    for col in single:
+        assert mat.loc[t, col] == pytest.approx(single[col], abs=1e-11)
+
+
+def test_p0_4b_arbitrary_minute_and_irregular_grid_single_equals_matrix():
+    """Sub-hourly and irregular timestamps must yield exact parity across all 23 features."""
+    alerts = pd.DataFrame(
+        [
+            {
+                "started_at": pd.Timestamp("2026-08-01 17:45:00", tz="UTC"),
+                "finished_at": pd.Timestamp("2026-08-01 18:15:30", tz="UTC"),
+                "duration_minutes": 30.5,
+            },
+            {
+                "started_at": pd.Timestamp("2026-08-01 19:00:00", tz="UTC"),
+                "finished_at": pd.NaT,
+                "duration_minutes": np.nan,
+            },
+        ]
+    )
+    neigh = pd.DataFrame(
+        [
+            {"region": "Сумська область", "started_at": pd.Timestamp("2026-08-01 18:10:00", tz="UTC")},
+            {"region": "Київська область", "started_at": pd.Timestamp("2026-08-01 18:40:00", tz="UTC")},
+        ]
+    )
+    irregular_grid = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-08-01 18:30:00", tz="UTC"),
+            pd.Timestamp("2026-08-01 18:45:15", tz="UTC"),
+            pd.Timestamp("2026-08-01 19:12:40", tz="UTC"),
+        ]
+    )
+
+    mat = build_feature_matrix(irregular_grid, alerts, neigh)
+    for t in irregular_grid:
+        single = extract_single_timestamp_features(t, alerts, neigh)
+        for col in single:
+            assert mat.loc[t, col] == pytest.approx(single[col], abs=1e-11)

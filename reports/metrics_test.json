@@ -19,20 +19,20 @@
       "positive_rate": 0.6116
     },
     "LogisticRegression": {
-      "brier_score": 0.19142,
-      "brier_skill_score": 0.6005,
-      "roc_auc": 0.8446,
-      "pr_auc": 0.9168,
-      "log_loss": 0.5626,
+      "brier_score": 0.18406,
+      "brier_skill_score": 0.6159,
+      "roc_auc": 0.8432,
+      "pr_auc": 0.9158,
+      "log_loss": 0.5378,
       "n_samples": 672,
       "positive_rate": 0.6116
     },
     "LightGBM": {
-      "brier_score": 0.15689,
-      "brier_skill_score": 0.6726,
-      "roc_auc": 0.8388,
+      "brier_score": 0.15463,
+      "brier_skill_score": 0.6773,
+      "roc_auc": 0.8396,
       "pr_auc": 0.9143,
-      "log_loss": 0.448,
+      "log_loss": 0.4394,
       "n_samples": 672,
       "positive_rate": 0.6116
     }
@@ -57,20 +57,20 @@
       "positive_rate": 0.4027
     },
     "LogisticRegression": {
-      "brier_score": 0.29435,
-      "brier_skill_score": 0.083,
-      "roc_auc": 0.6372,
-      "pr_auc": 0.5392,
-      "log_loss": 0.8651,
+      "brier_score": 0.28304,
+      "brier_skill_score": 0.1182,
+      "roc_auc": 0.6339,
+      "pr_auc": 0.5344,
+      "log_loss": 0.827,
       "n_samples": 437,
       "positive_rate": 0.4027
     },
     "LightGBM": {
-      "brier_score": 0.24126,
-      "brier_skill_score": 0.2484,
-      "roc_auc": 0.6237,
-      "pr_auc": 0.5092,
-      "log_loss": 0.6889,
+      "brier_score": 0.23778,
+      "brier_skill_score": 0.2592,
+      "roc_auc": 0.6253,
+      "pr_auc": 0.5165,
+      "log_loss": 0.6757,
       "n_samples": 437,
       "positive_rate": 0.4027
     }
@@ -99,7 +99,7 @@
       "brier_skill_score": 1.0,
       "roc_auc": "N/A",
       "pr_auc": "N/A",
-      "log_loss": 0.0002,
+      "log_loss": 0.0001,
       "n_samples": 235,
       "positive_rate": 1.0
     },
@@ -121,7 +121,7 @@
       "max_depth": 6,
       "min_child_samples": 100
     },
-    "val_brier_raw": 0.14982837217857875,
-    "val_brier_calibrated": 0.1251203049005721
+    "val_brier_raw": 0.15044330947014814,
+    "val_brier_calibrated": 0.12565080613841154
   }
 }

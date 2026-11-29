@@ -1,14 +1,27 @@
 """Time-series hourly grid builder and causal target generator."""
 
-from typing import Tuple
+from typing import Optional, Tuple
 import numpy as np
 import pandas as pd
 
-# Exact split boundaries (half-open intervals [start, end)):
+# Default benchmark split boundaries (half-open intervals [start, end)):
 TRAIN_START = pd.Timestamp("2022-03-01 00:00:00", tz="UTC")
-VAL_START   = pd.Timestamp("2026-08-17 14:00:00", tz="UTC")
-TEST_START  = pd.Timestamp("2026-09-14 14:00:00", tz="UTC")
-TEST_END    = pd.Timestamp("2026-10-12 14:00:00", tz="UTC")
+VAL_START = pd.Timestamp("2026-08-17 14:00:00", tz="UTC")
+TEST_START = pd.Timestamp("2026-09-14 14:00:00", tz="UTC")
+TEST_END = pd.Timestamp("2026-10-12 14:00:00", tz="UTC")
+
+
+def _ensure_utc_index(grid: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    if grid.tz is None:
+        return grid.tz_localize("UTC")
+    return grid.tz_convert("UTC")
+
+
+def _ensure_utc_ts(ts: pd.Timestamp) -> pd.Timestamp:
+    ts = pd.Timestamp(ts)
+    if ts.tz is None:
+        return ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
 
 
 def make_hourly_grid(start_time: pd.Timestamp, end_time: pd.Timestamp) -> pd.DatetimeIndex:
@@ -16,48 +29,63 @@ def make_hourly_grid(start_time: pd.Timestamp, end_time: pd.Timestamp) -> pd.Dat
 
     Half-open interval: start_time is included, end_time is excluded.
     """
-    if start_time.tz is None:
-        start_time = start_time.tz_localize("UTC")
-    if end_time.tz is None:
-        end_time = end_time.tz_localize("UTC")
-
+    start_time = _ensure_utc_ts(start_time)
+    end_time = _ensure_utc_ts(end_time)
     return pd.date_range(start_time, end_time, freq="1h", inclusive="left")
 
 
-def compute_target(grid: pd.DatetimeIndex, alerts_df: pd.DataFrame) -> pd.Series:
+def compute_target(
+    grid: pd.DatetimeIndex,
+    alerts_df: pd.DataFrame,
+    snapshot_time_utc: Optional[pd.Timestamp] = None,
+) -> pd.Series:
     """Compute binary target Y_T for each hour T in the grid.
 
     Y_T = 1 if any alert in alerts_df intersects [T, T + 1h), else 0.
     An alert intersects [T, T + 1h) if:
         started_at < T + 1h AND (finished_at > T OR finished_at is NaT)
+
+    If snapshot_time_utc (or ``alerts_df.attrs["snapshot_time_utc"]``) is present,
+    raises ValueError when ``grid.max() > snapshot_time_utc`` so ongoing alerts
+    (finished_at = NaT) cannot fabricate future positive labels beyond snapshot time.
     """
-    if alerts_df.empty or len(grid) == 0:
+    if len(grid) == 0:
+        return pd.Series([], index=grid, name="target_in_1h", dtype=int)
+
+    grid_utc = _ensure_utc_index(grid)
+    effective_snap = (
+        snapshot_time_utc
+        if snapshot_time_utc is not None
+        else alerts_df.attrs.get("snapshot_time_utc")
+    )
+    if effective_snap is not None:
+        snap_utc = _ensure_utc_ts(effective_snap)
+        if grid_utc.max() > snap_utc:
+            raise ValueError(
+                f"Cannot compute target past snapshot observation time: "
+                f"grid.max()={grid_utc.max()} > snapshot_time_utc={snap_utc}."
+            )
+
+    if alerts_df.empty:
         return pd.Series(0, index=grid, name="target_in_1h", dtype=int)
 
-    # Sort alerts by started_at
     alerts_sorted = alerts_df.sort_values("started_at").reset_index(drop=True)
-    starts = alerts_sorted["started_at"].to_numpy()
+    starts_ns = pd.DatetimeIndex(alerts_sorted["started_at"]).tz_convert("UTC").as_unit("ns").asi8
     far_future = pd.Timestamp("2100-01-01", tz="UTC")
-    finishes = alerts_sorted["finished_at"].fillna(far_future).to_numpy()
+    finishes_series = pd.to_datetime(alerts_sorted["finished_at"], utc=True).fillna(far_future)
+    finishes_ns = pd.DatetimeIndex(finishes_series).as_unit("ns").asi8
+    prefix_max_fin = np.maximum.accumulate(finishes_ns)
 
-    grid_arr = grid.to_numpy()
-    grid_next = (grid + pd.Timedelta(hours=1)).to_numpy()
+    grid_ns = grid_utc.as_unit("ns").asi8
+    grid_next_ns = (grid_utc + pd.Timedelta(hours=1)).as_unit("ns").asi8
 
-    n = len(grid)
-    targets = np.zeros(n, dtype=int)
+    idx_end = np.searchsorted(starts_ns, grid_next_ns, side="left")
+    targets = np.zeros(len(grid), dtype=int)
+    valid = idx_end > 0
+    if np.any(valid):
+        targets[valid] = (prefix_max_fin[idx_end[valid] - 1] > grid_ns[valid]).astype(int)
 
-    for i in range(n):
-        t = grid_arr[i]
-        t_next = grid_next[i]
-
-        # Candidates: alerts starting before t_next
-        idx_end = np.searchsorted(starts, t_next, side="left")
-        if idx_end > 0:
-            cands_fin = finishes[:idx_end]
-            if np.any(cands_fin > t):
-                targets[i] = 1
-
-    return pd.Series(targets, index=grid, name="target_in_1h")
+    return pd.Series(targets, index=grid, name="target_in_1h", dtype=int)
 
 
 def split_time_series(
@@ -78,7 +106,7 @@ def split_time_series(
         raise TypeError("DataFrame must be indexed by pd.DatetimeIndex.")
 
     train_df = df[(df.index >= train_start) & (df.index < val_start)]
-    val_df   = df[(df.index >= val_start) & (df.index < test_start)]
-    test_df  = df[(df.index >= test_start) & (df.index < test_end)]
+    val_df = df[(df.index >= val_start) & (df.index < test_start)]
+    test_df = df[(df.index >= test_start) & (df.index < test_end)]
 
     return train_df, val_df, test_df

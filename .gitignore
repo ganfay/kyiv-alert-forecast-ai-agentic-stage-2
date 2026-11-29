@@ -22,12 +22,13 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Large datasets & scratch research files
-data/raw/
+# Datasets & scratch research files
+data/
 data_research/
+ai_interaction_log.txt
 *.tmp
 .tmp_*
 
-# Trained model weights (regenerated via python src/train_and_evaluate.py)
-reports/models/*.joblib
+# Trained model weights & metadata (regenerated via ./kyiv-forecast train)
+reports/models/
 *.joblib

@@ -1,0 +1,512 @@
+"""User-friendly CLI interface for Kyiv Air Alert Forecast."""
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+from typing import List, Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.service import (
+    AlertForecastService,
+    ForecastError,
+    ForecastResult,
+    SystemStatus,
+)
+from src.train_and_evaluate import run_training
+
+
+class _Palette:
+    """Minimal ANSI color palette with automatic TTY / NO_COLOR handling."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def wrap(self, text: str, code: str) -> str:
+        if not self.enabled:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def bold(self, text: str) -> str:
+        return self.wrap(text, "1")
+
+    def dim(self, text: str) -> str:
+        return self.wrap(text, "2")
+
+    def red(self, text: str) -> str:
+        return self.wrap(text, "31;1")
+
+    def green(self, text: str) -> str:
+        return self.wrap(text, "32;1")
+
+    def yellow(self, text: str) -> str:
+        return self.wrap(text, "33;1")
+
+    def cyan(self, text: str) -> str:
+        return self.wrap(text, "36;1")
+
+
+def _format_duration_uk(minutes: Optional[float]) -> str:
+    if minutes is None:
+        return "триває"
+    total_min = max(0, int(round(minutes)))
+    if total_min < 1:
+        return "< 1 хв"
+    if total_min < 60:
+        return f"{total_min} хв"
+    hours, rem_min = divmod(total_min, 60)
+    if rem_min == 0:
+        return f"{hours} год"
+    return f"{hours} год {rem_min} хв"
+
+
+def _format_age_uk(minutes: Optional[float]) -> str:
+    if minutes is None:
+        return "невідомо"
+    if minutes < 2.0:
+        return "щойно"
+    if minutes < 60.0:
+        return f"{int(round(minutes))} хв тому"
+    if minutes < 48.0 * 60.0:
+        return f"{minutes / 60.0:.1f} год тому"
+    return f"{minutes / 1440.0:.1f} д тому"
+
+
+def _render_gauge(prob: float, width: int = 20) -> str:
+    filled = max(0, min(width, int(round(prob * width))))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _color_risk(pal: _Palette, risk_code: str, text: str) -> str:
+    if risk_code in {"ACTIVE_NOW", "HIGH"}:
+        return pal.red(text)
+    if risk_code in {"MODERATE", "ELEVATED"}:
+        return pal.yellow(text)
+    return pal.green(text)
+
+
+def render_forecast(res: ForecastResult, pal: _Palette) -> str:
+    lines: List[str] = []
+    sep = "━" * 74
+    thin = "─" * 74
+
+    lines.append(pal.dim(sep))
+    lines.append(pal.bold("🚨 KYIV AIR ALERT FORECAST  [T, T+1h)"))
+    lines.append(pal.dim(sep))
+
+    win_kyiv = (
+        f"{res.moment_t_kyiv.strftime('%Y-%m-%d')}  "
+        f"{res.moment_t_kyiv.strftime('%H:%M')} -> {res.window_end_kyiv.strftime('%H:%M')} "
+        f"{res.moment_t_kyiv.strftime('%Z')}"
+    )
+    lines.append(f"  Вікно (Київ):   {pal.cyan(win_kyiv)}")
+    lines.append(f"  Момент T (UTC): {res.moment_t_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    lines.append(
+        f"  Свіжість даних: знімок Київ Цифровий ({_format_age_uk(res.freshness.snapshot_age_minutes)})"
+    )
+
+    if res.kyiv_status.is_active:
+        started_str = f" з {res.kyiv_status.active_started_at_kyiv}" if res.kyiv_status.active_started_at_kyiv else ""
+        status_str = pal.red(
+            f"🔴 ПОВІТРЯНА ТРИВОГА ТРИВАЄ вже {_format_duration_uk(res.kyiv_status.active_duration_min)}{started_str}"
+        )
+    else:
+        since_str = _format_duration_uk(res.kyiv_status.hours_since_last_end * 60.0)
+        prev_str = (
+            f" · попередня тривала {_format_duration_uk(res.kyiv_status.last_closed_duration_min)}"
+            if res.kyiv_status.last_closed_duration_min > 0
+            else ""
+        )
+        status_str = pal.green(f"🟢 ТИХО (відбій {since_str} тому{prev_str})")
+
+    lines.append(f"  Стан у Києві:   {status_str}")
+    lines.append(pal.dim(thin))
+
+    bar = _render_gauge(res.prob_calibrated)
+    pct = f"{res.prob_calibrated * 100:5.1f}%"
+    badge_text = (
+        f"[{res.risk_label}]" if res.risk_code == "ACTIVE_NOW" else f"[{res.risk_label} РИЗИК]"
+    )
+    badge = _color_risk(pal, res.risk_code, badge_text)
+    colored_bar = _color_risk(pal, res.risk_code, f"[{bar}]")
+
+    lines.append(f"  Прогноз [T, T+1h):  {colored_bar} {pal.bold(pct)}  {badge}")
+    if res.kyiv_status.is_active:
+        lines.append(
+            pal.dim("  Пояснення:          тривога вже лунає в момент T, тому [T, T+1h) гарантовано перетинається.")
+        )
+    lines.append(f"    ├─ Калібрована (LightGBM + Platt):  {res.prob_calibrated * 100:5.1f}%")
+    lines.append(f"    ├─ Сира оцінка (Raw LightGBM):      {res.prob_raw * 100:5.1f}%")
+    lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
+    lines.append(f"    └─ Кліматологія (Climatology):      {res.prob_climatology * 100:5.1f}%")
+
+    lines.append(pal.dim(thin))
+    lines.append(
+        "  🛰️  Сусідні області (Київська, Чернігівська, Сумська, Полтавська, Черкаська, Житомирська):"
+    )
+    lines.append(
+        f"     Стартів за [T-1h, T): {res.neighbor_activity.starts_last_1h} "
+        f"(Київська обл.: {res.neighbor_activity.kyiv_oblast_starts_last_1h})  |  "
+        f"за [T-3h, T): {res.neighbor_activity.starts_last_3h}  |  "
+        f"за [T-6h, T): {res.neighbor_activity.starts_last_6h}"
+    )
+
+    if res.neighbor_activity.recent_starts_3h:
+        for item in res.neighbor_activity.recent_starts_3h[:6]:
+            lines.append(
+                f"       • {item.region} — {_format_duration_uk(item.minutes_ago)} тому ({item.started_at_kyiv})"
+            )
+        extra = len(res.neighbor_activity.recent_starts_3h) - 6
+        if extra > 0:
+            lines.append(pal.dim(f"       ... ще {extra} подій за останні 3 год"))
+    else:
+        lines.append(pal.dim("       • За останні 3 год стартів у сусідніх областях не зафіксовано."))
+
+    if res.warnings:
+        lines.append(pal.dim(thin))
+        for w in res.warnings:
+            lines.append(pal.yellow(f"  ⚠️  {w}"))
+
+    lines.append(pal.dim(sep))
+    return "\n".join(lines)
+
+
+def render_status(st: SystemStatus, pal: _Palette) -> str:
+    lines: List[str] = []
+    sep = "━" * 74
+    lines.append(pal.dim(sep))
+    lines.append(pal.bold("📊 KYIV AIR ALERT FORECAST — СТАН СИСТЕМИ"))
+    lines.append(pal.dim(sep))
+
+    if st.snapshot_exists:
+        snap_name = Path(st.snapshot_file).name if st.snapshot_file else "-"
+        lines.append(
+            f"  📦 Kyiv Digital HTML:  {pal.green('ГОТОВО')} ({snap_name}, {_format_age_uk(st.snapshot_age_minutes)})"
+        )
+        state_str = (
+            pal.red("🔴 ТРИВОГА ТРИВАЄ")
+            if st.kyiv_active_now
+            else pal.green("🟢 ТИХО")
+        )
+        lines.append(
+            f"     Записів тривог:     {st.kyiv_alerts_count}  |  Останній стан: {state_str} ({st.kyiv_latest_event_kyiv})"
+        )
+    else:
+        lines.append(f"  📦 Kyiv Digital HTML:  {pal.red('ВІДСУТНІЙ')} (запустіть `./kyiv-forecast sync`)")
+
+    if st.volunteer_exists:
+        vol_age = f"{st.volunteer_age_hours:.1f} год тому" if st.volunteer_age_hours is not None else "-"
+        lines.append(
+            f"  🛰️  eTryvoga CSV:       {pal.green('ГОТОВО')} ({st.volunteer_rows_count} стартів сусідів, кеш {vol_age})"
+        )
+        lines.append(f"     Остання подія CSV:  {st.volunteer_latest_event_utc or 'невідомо'}")
+    else:
+        lines.append(f"  🛰️  eTryvoga CSV:       {pal.red('ВІДСУТНІЙ')} (запустіть `./kyiv-forecast sync`)")
+
+    if st.models_ready:
+        lines.append(f"  🤖 Моделі (LightGBM):  {pal.green('ГОТОВІ')}")
+        if st.metadata:
+            lines.append(
+                f"     Навчання:           {st.metadata.get('trained_at_utc', '-')[:19]} UTC "
+                f"({st.metadata.get('n_features', '?')} фічей)"
+            )
+            lines.append(
+                f"     Тестове вікно:      {st.metadata.get('test_start', '')[:16]} -> "
+                f"{st.metadata.get('test_end', '')[:16]}"
+            )
+            lines.append(
+                f"     Test метрики:       Overall Brier={st.metadata.get('brier_test')}, "
+                f"AUC={st.metadata.get('roc_auc_test')}  |  "
+                f"Onset Brier={st.metadata.get('onset_brier_test')}, AUC={st.metadata.get('onset_roc_auc_test')}"
+            )
+    else:
+        lines.append(
+            f"  🤖 Моделі (LightGBM):  {pal.red('НЕ НАВЧЕНІ')} (відсутні: {', '.join(st.missing_models)})"
+        )
+        lines.append(pal.dim("     Підказка: запустіть `./kyiv-forecast train`"))
+
+    lines.append(pal.dim(sep))
+    return "\n".join(lines)
+
+
+def render_history(hist: dict, pal: _Palette) -> str:
+    lines: List[str] = []
+    sep = "━" * 74
+    lines.append(pal.dim(sep))
+    lines.append(pal.bold("📜 ОСТАННІ ПОДІЇ — КИЇВ ТА СУСІДНІ ОБЛАСТІ"))
+    lines.append(pal.dim(sep))
+    lines.append(f"  Знімок Kyiv Digital: {Path(hist['snapshot_file']).name} ({hist['snapshot_time_utc'][:19]}Z)")
+    lines.append("")
+    lines.append(pal.bold("  🔴 Тривоги в Києві:"))
+    for item in hist["kyiv_alerts"]:
+        if item["is_ongoing"]:
+            lines.append(pal.red(f"    • {item['started_at_kyiv']}  ->  ТРИВАЄ ЗАРАЗ"))
+        else:
+            dur = _format_duration_uk(item["duration_minutes"])
+            lines.append(
+                f"    • {item['started_at_kyiv']}  ->  {item['finished_at_kyiv']}  ({dur})"
+            )
+
+    lines.append("")
+    lines.append(pal.bold("  🛰️  Останні старти в сусідніх областях:"))
+    if hist["neighbor_starts"]:
+        for item in hist["neighbor_starts"]:
+            lines.append(
+                f"    • {item['started_at_kyiv']}  |  {item['region']:<22} ({_format_age_uk(item['minutes_ago'])})"
+            )
+    else:
+        lines.append(pal.dim("    • Дані сусідніх областей відсутні."))
+    lines.append(pal.dim(sep))
+    return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors.")
+    common.add_argument("-v", "--verbose", action="store_true", help="Show info logs on stderr.")
+    common.add_argument("--debug", action="store_true", help="Print full tracebacks on errors.")
+
+    parser = argparse.ArgumentParser(
+        prog="kyiv-forecast",
+        parents=[common],
+        description=(
+            "Kyiv Air Alert Forecast [T, T+1h) — каузальний прогноз повітряної тривоги в Києві.\n"
+            "Без підкоманди автоматично запускається `predict`."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Приклади використання:\n"
+            "  ./kyiv-forecast                          Прогноз на зараз (автоматичне оновлення)\n"
+            "  ./kyiv-forecast -t '18:30'               Прогноз на сьогодні 18:30 за Києвом\n"
+            "  ./kyiv-forecast -t '-2h' --offline       Офлайн-прогноз 2 години тому з кешу\n"
+            "  ./kyiv-forecast -t '2026-10-12 18:00' --json\n"
+            "  ./kyiv-forecast status                   Стан локального кешу та моделей\n"
+            "  ./kyiv-forecast sync -f                  Примусово оновити обидва датасети\n"
+            "  ./kyiv-forecast history -n 10            Останні 10 тривог у Києві та сусідах\n"
+            "  ./kyiv-forecast train [--latest]         Навчання моделей і генерація звітів"
+        ),
+    )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    # predict
+    p_pred = subparsers.add_parser(
+        "predict",
+        parents=[common],
+        help="Прогноз ймовірності тривоги у вікні [T, T+1h) (за замовчуванням).",
+    )
+    p_pred.add_argument(
+        "-t",
+        "--timestamp",
+        type=str,
+        default=None,
+        help="Момент T ('now', '18:30', '-2h', '2026-10-12 18:00:00' або ISO UTC).",
+    )
+    p_pred.add_argument(
+        "-r",
+        "--refresh",
+        "--force-refresh",
+        dest="force_refresh",
+        action="store_true",
+        help="Примусово завантажити свіжі дані Kyiv Digital та eTryvoga.",
+    )
+    p_pred.add_argument(
+        "--offline",
+        action="store_true",
+        help="Працювати лише з локальним кешем (без мережевих запитів).",
+    )
+    p_pred.add_argument(
+        "--model-path",
+        type=str,
+        default=None,
+        help="Шлях до власного файлу навченої моделі LightGBM (.joblib).",
+    )
+    p_pred.add_argument("--json", action="store_true", help="Вивести результат у форматі JSON.")
+
+    # status
+    p_status = subparsers.add_parser(
+        "status",
+        parents=[common],
+        help="Перевірити стан локальних даних і готовність моделей.",
+    )
+    p_status.add_argument("--json", action="store_true", help="Вивести статус у форматі JSON.")
+
+    # sync
+    p_sync = subparsers.add_parser(
+        "sync",
+        parents=[common],
+        help="Синхронізувати знімки Kyiv Digital та датасет сусідніх областей.",
+    )
+    p_sync.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Примусово перезавантажити файли, навіть якщо кеш вже існує.",
+    )
+    p_sync.add_argument("--json", action="store_true", help="Вивести результат у форматі JSON.")
+
+    # history
+    p_hist = subparsers.add_parser(
+        "history",
+        parents=[common],
+        help="Показати останні тривоги в Києві та старти у сусідніх областях.",
+    )
+    p_hist.add_argument(
+        "-n",
+        "--limit",
+        type=int,
+        default=10,
+        help="Скільки останніх записів показати (за замовчуванням 10).",
+    )
+    p_hist.add_argument(
+        "-r",
+        "--refresh",
+        action="store_true",
+        help="Оновити дані перед показом історії.",
+    )
+    p_hist.add_argument("--offline", action="store_true", help="Тільки локальний кеш.")
+    p_hist.add_argument("--json", action="store_true", help="Вивести у форматі JSON.")
+
+    # train
+    p_train = subparsers.add_parser(
+        "train",
+        parents=[common],
+        help="Навчити всі моделі, оцінити на Test та оновити звіти й графіки.",
+    )
+    p_train.add_argument(
+        "-r",
+        "--refresh",
+        action="store_true",
+        help="Оновити обидва датасети перед навчанням.",
+    )
+    p_train.add_argument(
+        "--latest",
+        action="store_true",
+        help="Використати найсвіжіші 28 діб до знімка як Test спліт.",
+    )
+    p_train.add_argument(
+        "--split-end",
+        type=str,
+        default=None,
+        help="Власна UTC-межа кінця Test спліту (наприклад '2026-10-12 14:00:00').",
+    )
+
+    return parser
+
+
+def _normalize_argv(argv: List[str]) -> List[str]:
+    known_cmds = {"predict", "status", "sync", "history", "train"}
+    value_flags = {"-t", "--timestamp", "--model-path", "--split-end", "-n", "--limit"}
+    if not argv:
+        return ["predict"]
+    first = argv[0]
+    if first in known_cmds or first in {"-h", "--help"}:
+        return argv
+
+    skip_next = False
+    for tok in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in value_flags:
+            skip_next = True
+            continue
+        if tok in known_cmds:
+            return argv
+
+    if first.startswith("-"):
+        return ["predict", *argv]
+    return argv
+
+
+def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastService] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    norm_argv = _normalize_argv(raw_argv)
+
+    parser = _build_parser()
+    args = parser.parse_args(norm_argv)
+
+    cmd = args.command or "predict"
+    log_level = logging.INFO if (args.verbose or cmd == "train") else logging.WARNING
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stderr,
+        force=True,
+    )
+
+    color_enabled = (
+        sys.stdout.isatty()
+        and os.environ.get("NO_COLOR") is None
+        and not getattr(args, "no_color", False)
+    )
+    pal = _Palette(enabled=color_enabled)
+    svc = service or AlertForecastService()
+
+    try:
+        if cmd == "predict":
+            res = svc.predict(
+                timestamp=args.timestamp,
+                auto_refresh=not args.offline,
+                force_refresh=args.force_refresh,
+                offline=args.offline,
+                model_path=args.model_path,
+            )
+            if args.json:
+                print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(render_forecast(res, pal))
+            return 0
+
+        if cmd == "status":
+            st = svc.status()
+            if args.json:
+                print(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(render_status(st, pal))
+            return 0
+
+        if cmd == "sync":
+            print("⏳ Синхронізація Kyiv Digital та eTryvoga...", file=sys.stderr)
+            st = svc.sync(force=args.force)
+            if args.json:
+                print(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(render_status(st, pal))
+            return 0
+
+        if cmd == "history":
+            hist = svc.history(limit=args.limit, refresh=args.refresh, offline=args.offline)
+            if args.json:
+                print(json.dumps(hist, indent=2, ensure_ascii=False))
+            else:
+                print(render_history(hist, pal))
+            return 0
+
+        if cmd == "train":
+            run_training(refresh=args.refresh, latest=args.latest, split_end=args.split_end)
+            return 0
+
+        parser.print_help()
+        return 2
+
+    except ForecastError as err:
+        print(f"\n❌ Помилка: {err.message}", file=sys.stderr)
+        if err.hint:
+            print(f"💡 Підказка: {err.hint}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if getattr(args, "debug", False):
+            raise
+        print(f"\n❌ Непередбачена помилка: {exc}", file=sys.stderr)
+        print("💡 Запустіть з `--debug`, щоб побачити повний стек виклику.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
