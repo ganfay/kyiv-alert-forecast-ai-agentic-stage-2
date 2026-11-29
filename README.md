@@ -159,7 +159,7 @@ pytest -v
 
 Expected output:
 ```text
-============================== 40 passed in 2.96s ==============================
+============================== 42 passed in 3.97s ==============================
 ```
 
 ### 3. Sync Data & Train Models
@@ -186,9 +186,11 @@ The `./kyiv-forecast` wrapper automatically uses `.venv` (even without activatin
 # Forecast right now (auto-refreshes stale caches)
 ./kyiv-forecast
 
-# Specific Kyiv local time, time-only today, or relative offset
+# Specific Kyiv local time, time-only today, custom timezone, or relative offset
 ./kyiv-forecast -t "2026-10-12 18:00:00"
 ./kyiv-forecast -t "18:30"
+./kyiv-forecast --tz Europe/Warsaw -t "17:00"
+./kyiv-forecast --tz system
 ./kyiv-forecast -t "-2h" --offline
 
 # Operational inspection & cache management commands

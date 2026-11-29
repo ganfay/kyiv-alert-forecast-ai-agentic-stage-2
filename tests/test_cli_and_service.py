@@ -328,3 +328,64 @@ def test_cli_cold_start_auto_bootstrap(tmp_path: Path, monkeypatch, capsys):
     assert callable(called["progress_callback"])
     payload = json.loads(captured.out)
     assert payload["kyiv_status_at_T"]["is_active"] is True
+
+
+def test_cli_and_service_timezone_flag_invariance_and_display(tmp_path: Path, capsys):
+    """Same physical UTC instant in Kyiv/Warsaw/UTC must yield identical model probabilities."""
+    svc = _setup_fixture_workspace(tmp_path)
+    ref_now = datetime(2026, 11, 13, 3, 12, tzinfo=timezone.utc)
+
+    res_kyiv = svc.predict(
+        timestamp="2026-11-13 05:05:00",
+        offline=True,
+        now_utc=ref_now,
+        tz="Europe/Kyiv",
+    )
+    res_waw = svc.predict(
+        timestamp="2026-11-13 04:05:00",
+        offline=True,
+        now_utc=ref_now,
+        tz="Europe/Warsaw",
+    )
+    res_utc = svc.predict(
+        timestamp="2026-11-13 03:05:00",
+        offline=True,
+        now_utc=ref_now,
+        tz="UTC",
+    )
+
+    assert res_kyiv.moment_t_utc == res_waw.moment_t_utc == res_utc.moment_t_utc
+    assert res_waw.prob_calibrated == pytest.approx(res_kyiv.prob_calibrated)
+    assert res_utc.prob_calibrated == pytest.approx(res_kyiv.prob_calibrated)
+    assert res_waw.prob_raw == pytest.approx(res_kyiv.prob_raw)
+    assert res_utc.prob_raw == pytest.approx(res_kyiv.prob_raw)
+    assert res_waw.continuation_prob_1h == pytest.approx(res_kyiv.continuation_prob_1h)
+    assert res_utc.continuation_prob_1h == pytest.approx(res_kyiv.continuation_prob_1h)
+
+    rc = cli_main(
+        ["--tz", "Europe/Warsaw", "-t", "2026-11-13 04:05:00", "--offline", "--no-color"],
+        service=svc,
+    )
+    assert rc == 0
+    waw_out = capsys.readouterr().out
+    assert "Вікно (Europe/Warsaw):" in waw_out
+    assert "04:05 -> 05:05 CET" in waw_out
+    assert "Ще триватиме о 05:05" in waw_out
+
+    rc = cli_main(["--tz", "UTC", "status", "--json"], service=svc)
+    assert rc == 0
+    st_json = json.loads(capsys.readouterr().out)
+    assert st_json["display_timezone"] == "UTC"
+    assert st_json["kyiv_latest_event_display"].endswith("UTC")
+
+    rc = cli_main(["history", "--tz", "UTC", "--offline", "--no-color"], service=svc)
+    assert rc == 0
+    hist_out = capsys.readouterr().out
+    assert "Часова зона:        UTC" in hist_out
+    assert "2026-11-13 03:00" in hist_out
+
+    rc = cli_main(["--tz", "Mars/Phobos", "--offline"], service=svc)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Помилка:" in err
+    assert "Невідома часова зона" in err

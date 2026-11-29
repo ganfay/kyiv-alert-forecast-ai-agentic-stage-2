@@ -1,11 +1,12 @@
 """Reusable forecast service layer for CLI, bots, and web APIs."""
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import json
+import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import zoneinfo
 import joblib
 import pandas as pd
@@ -41,6 +42,29 @@ _AGO_OFFSET_REGEX = re.compile(
     r"^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|год|m|min|mins|minute|minutes|хв|d|day|days|д)\s+ago$"
 )
 _TIME_ONLY_REGEX = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
+_FIXED_OFFSET_REGEX = re.compile(
+    r"^(?:utc|gmt)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$",
+    re.IGNORECASE,
+)
+_TZ_ALIASES: Dict[str, str] = {
+    "kyiv": "Europe/Kyiv",
+    "kiev": "Europe/Kyiv",
+    "ua": "Europe/Kyiv",
+    "ukraine": "Europe/Kyiv",
+    "europe/kyiv": "Europe/Kyiv",
+    "europe/kiev": "Europe/Kyiv",
+    "warsaw": "Europe/Warsaw",
+    "berlin": "Europe/Berlin",
+    "prague": "Europe/Prague",
+    "vilnius": "Europe/Vilnius",
+    "london": "Europe/London",
+    "paris": "Europe/Paris",
+    "ny": "America/New_York",
+    "new_york": "America/New_York",
+    "chicago": "America/Chicago",
+    "la": "America/Los_Angeles",
+    "tokyo": "Asia/Tokyo",
+}
 
 
 class ForecastError(Exception):
@@ -76,6 +100,7 @@ class KyivStatusInfo:
     hours_since_last_end: float
     last_closed_duration_min: float
     minutes_last_24h: float
+    active_started_at_display: Optional[str] = None
 
 
 @dataclass
@@ -84,6 +109,7 @@ class NeighborStartItem:
     started_at_kyiv: str
     started_at_utc: str
     minutes_ago: float
+    started_at_display: Optional[str] = None
 
 
 @dataclass
@@ -125,11 +151,24 @@ class ForecastResult:
     continuation_prob_1h: Optional[float] = None
     all_clear_prob_1h: Optional[float] = None
     warnings: List[str] = field(default_factory=list)
+    display_tz: str = "Europe/Kyiv"
+    moment_t_display: Optional[pd.Timestamp] = None
+    window_end_display: Optional[pd.Timestamp] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        disp_t = self.moment_t_display if self.moment_t_display is not None else self.moment_t_kyiv
+        disp_end = (
+            self.window_end_display if self.window_end_display is not None else self.window_end_kyiv
+        )
+        disp_abbr = disp_t.strftime("%Z")
+        win_disp = f"[{disp_t.strftime('%Y-%m-%d %H:%M')}, {disp_end.strftime('%Y-%m-%d %H:%M')})"
+        if disp_abbr:
+            win_disp = f"{win_disp} {disp_abbr}"
         return {
+            "display_timezone": self.display_tz,
             "moment_T_utc": self.moment_t_utc.isoformat(),
             "moment_T_kyiv": self.moment_t_kyiv.isoformat(),
+            "moment_T_display": disp_t.isoformat(),
             "forecast_window_utc": (
                 f"[{self.moment_t_utc.strftime('%Y-%m-%d %H:%M')}, "
                 f"{self.window_end_utc.strftime('%Y-%m-%d %H:%M')})"
@@ -138,11 +177,16 @@ class ForecastResult:
                 f"[{self.moment_t_kyiv.strftime('%Y-%m-%d %H:%M')}, "
                 f"{self.window_end_kyiv.strftime('%Y-%m-%d %H:%M')})"
             ),
+            "forecast_window_display": win_disp,
             "risk_code": self.risk_code,
             "risk_label": self.risk_label,
             "kyiv_status_at_T": {
                 "is_active": self.kyiv_status.is_active,
                 "active_started_at_kyiv": self.kyiv_status.active_started_at_kyiv,
+                "active_started_at_display": (
+                    self.kyiv_status.active_started_at_display
+                    or self.kyiv_status.active_started_at_kyiv
+                ),
                 "active_duration_minutes": (
                     round(self.kyiv_status.active_duration_min, 2)
                     if self.kyiv_status.is_active
@@ -179,6 +223,7 @@ class ForecastResult:
                     {
                         "region": item.region,
                         "started_at_kyiv": item.started_at_kyiv,
+                        "started_at_display": item.started_at_display or item.started_at_kyiv,
                         "started_at_utc": item.started_at_utc,
                         "minutes_ago": round(item.minutes_ago, 1),
                     }
@@ -188,6 +233,7 @@ class ForecastResult:
                     {
                         "region": item.region,
                         "started_at_kyiv": item.started_at_kyiv,
+                        "started_at_display": item.started_at_display or item.started_at_kyiv,
                         "started_at_utc": item.started_at_utc,
                         "minutes_ago": round(item.minutes_ago, 1),
                     }
@@ -212,6 +258,8 @@ class RecentAlertItem:
     finished_at_kyiv: Optional[str]
     duration_minutes: Optional[float]
     is_ongoing: bool
+    started_at_display: Optional[str] = None
+    finished_at_display: Optional[str] = None
 
 
 @dataclass
@@ -233,9 +281,87 @@ class SystemStatus:
     missing_models: List[str]
     metadata: Optional[Dict[str, Any]] = None
     test_metrics: Optional[Dict[str, Any]] = None
+    display_timezone: str = "Europe/Kyiv"
+    kyiv_latest_event_display: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def resolve_timezone(tz_spec: Optional[Union[str, tzinfo]] = None) -> Tuple[tzinfo, str]:
+    """Resolve IANA name, alias, 'system'/'UTC', or fixed UTC offset into (tzinfo, label)."""
+    if tz_spec is None:
+        env_tz = os.environ.get("KYIV_FORECAST_TZ", "").strip()
+        if not env_tz:
+            return KYIV_TZ, "Europe/Kyiv"
+        return resolve_timezone(env_tz)
+
+    if isinstance(tz_spec, tzinfo):
+        if tz_spec == UTC_TZ:
+            return UTC_TZ, "UTC"
+        label = getattr(tz_spec, "key", None) or tz_spec.tzname(None) or "Custom"
+        return tz_spec, label
+
+    raw = str(tz_spec).strip()
+    if not raw:
+        return KYIV_TZ, "Europe/Kyiv"
+
+    low = raw.lower()
+    if low in {"utc", "z", "gmt", "etc/utc"}:
+        return UTC_TZ, "UTC"
+
+    if low in {"system", "local", "auto"}:
+        tz_env = os.environ.get("TZ", "").strip().lstrip(":")
+        if tz_env and tz_env.lower() not in {"system", "local", "auto"}:
+            try:
+                return resolve_timezone(tz_env)
+            except ForecastError:
+                pass
+        localtime = Path("/etc/localtime")
+        if localtime.exists():
+            try:
+                resolved = str(localtime.resolve())
+                if "/zoneinfo/" in resolved:
+                    iana_name = resolved.split("/zoneinfo/", 1)[1]
+                    z = zoneinfo.ZoneInfo(iana_name)
+                    return z, z.key
+            except Exception:
+                pass
+        local_dt = datetime.now().astimezone()
+        return local_dt.tzinfo or UTC_TZ, local_dt.tzname() or "local"
+
+    alias_target = _TZ_ALIASES.get(low)
+    if alias_target:
+        z = zoneinfo.ZoneInfo(alias_target)
+        return z, z.key
+
+    m_off = _FIXED_OFFSET_REGEX.match(raw)
+    if m_off:
+        sign = m_off.group(1)
+        hh = int(m_off.group(2))
+        mm = int(m_off.group(3) or 0)
+        if hh > 14 or mm >= 60 or (hh == 14 and mm > 0):
+            raise ForecastError(
+                f"Некоректний UTC-зсув: '{raw}'.",
+                hint="Допустимий діапазон: від -14:00 до +14:00 (наприклад '+01:00' або 'UTC-5').",
+            )
+        delta = timedelta(hours=hh, minutes=mm) * (1 if sign == "+" else -1)
+        label = f"UTC{sign}{hh:02d}:{mm:02d}"
+        return timezone(delta, name=label), label
+
+    try:
+        z = zoneinfo.ZoneInfo(raw)
+        return z, z.key
+    except Exception:
+        for cand in zoneinfo.available_timezones():
+            if cand.lower() == low:
+                z = zoneinfo.ZoneInfo(cand)
+                return z, z.key
+
+    raise ForecastError(
+        f"Невідома часова зона: '{raw}'.",
+        hint="Приклади: 'Europe/Kyiv', 'Europe/Warsaw', 'UTC', 'system', '+01:00'.",
+    )
 
 
 def _to_utc_datetime(dt: Optional[datetime]) -> datetime:
@@ -255,23 +381,32 @@ def _unit_to_timedelta(amount: float, unit: str) -> timedelta:
     return timedelta(days=amount)
 
 
+def _localize_tz_safe(ts_naive: pd.Timestamp, tz_obj: tzinfo) -> pd.Timestamp:
+    if isinstance(tz_obj, zoneinfo.ZoneInfo):
+        return ts_naive.tz_localize(tz_obj, ambiguous=True, nonexistent="shift_forward").tz_convert(UTC_TZ)
+    return ts_naive.tz_localize(tz_obj).tz_convert(UTC_TZ)
+
+
 def _localize_kyiv_safe(ts_naive: pd.Timestamp) -> pd.Timestamp:
-    return ts_naive.tz_localize(KYIV_TZ, ambiguous=True, nonexistent="shift_forward").tz_convert(UTC_TZ)
+    return _localize_tz_safe(ts_naive, KYIV_TZ)
 
 
 def parse_user_timestamp(
     ts_input: Union[None, str, datetime, pd.Timestamp],
     now_utc: Optional[datetime] = None,
+    tz: Optional[Union[str, tzinfo]] = None,
 ) -> pd.Timestamp:
     """Parse flexible user timestamp string/object into UTC pd.Timestamp."""
     ref_now = _to_utc_datetime(now_utc)
     if ts_input is None:
         return pd.Timestamp(ref_now.replace(microsecond=0))
 
+    tz_obj, _ = resolve_timezone(tz)
+
     if isinstance(ts_input, (pd.Timestamp, datetime)):
         ts = pd.Timestamp(ts_input)
         if ts.tz is None:
-            return _localize_kyiv_safe(ts)
+            return _localize_tz_safe(ts, tz_obj)
         return ts.tz_convert(UTC_TZ)
 
     raw = str(ts_input).strip()
@@ -289,15 +424,15 @@ def parse_user_timestamp(
     m_time = _TIME_ONLY_REGEX.match(raw)
     if m_time:
         hh, mm, ss = int(m_time.group(1)), int(m_time.group(2)), int(m_time.group(3) or 0)
-        today_kyiv = ref_now.astimezone(KYIV_TZ).date()
+        today_local = ref_now.astimezone(tz_obj).date()
         try:
-            naive_dt = datetime(today_kyiv.year, today_kyiv.month, today_kyiv.day, hh, mm, ss)
+            naive_dt = datetime(today_local.year, today_local.month, today_local.day, hh, mm, ss)
         except ValueError as exc:
             raise ForecastError(
                 f"Некоректний час доби: '{raw}'.",
                 hint="Використовуйте формат HH:MM, наприклад '18:30'.",
             ) from exc
-        return _localize_kyiv_safe(pd.Timestamp(naive_dt))
+        return _localize_tz_safe(pd.Timestamp(naive_dt), tz_obj)
 
     try:
         ts = pd.to_datetime(raw)
@@ -314,7 +449,7 @@ def parse_user_timestamp(
         )
 
     if ts.tz is None:
-        return _localize_kyiv_safe(ts)
+        return _localize_tz_safe(ts, tz_obj)
     return ts.tz_convert(UTC_TZ)
 
 
@@ -339,17 +474,23 @@ class AlertForecastService:
         volunteer_path: Path = DEFAULT_VOLUNTEER_CSV,
         models_dir: Path = DEFAULT_MODELS_DIR,
         metrics_path: Path = DEFAULT_METRICS_PATH,
+        default_tz: Optional[str] = None,
     ):
         self.snapshots_dir = Path(snapshots_dir)
         self.volunteer_path = Path(volunteer_path)
         self.models_dir = Path(models_dir)
         self.metrics_path = Path(metrics_path)
+        self.default_tz = default_tz
+
+    def _resolve_tz(self, tz: Optional[Union[str, tzinfo]] = None) -> Tuple[tzinfo, str]:
+        return resolve_timezone(tz if tz is not None else self.default_tz)
 
     def sync(
         self,
         force: bool = False,
         now_utc: Optional[datetime] = None,
         progress_callback: Optional[ProgressCallback] = None,
+        tz: Optional[Union[str, tzinfo]] = None,
     ) -> SystemStatus:
         """Download or refresh Kyiv Digital and volunteer datasets."""
         try:
@@ -364,7 +505,7 @@ class AlertForecastService:
                 f"Не вдалося синхронізувати дані: {exc}",
                 hint="Перевірте доступ до інтернету та повторіть `./kyiv-forecast sync`.",
             ) from exc
-        return self.status(now_utc=now_utc)
+        return self.status(now_utc=now_utc, tz=tz)
 
     def reset_cache(self) -> Dict[str, int]:
         """Remove downloaded datasets and trained model artifacts to simulate a cold start."""
@@ -397,8 +538,13 @@ class AlertForecastService:
             "models_removed": models_removed,
         }
 
-    def status(self, now_utc: Optional[datetime] = None) -> SystemStatus:
+    def status(
+        self,
+        now_utc: Optional[datetime] = None,
+        tz: Optional[Union[str, tzinfo]] = None,
+    ) -> SystemStatus:
         """Inspect local datasets, latest alert state, and model readiness without network calls."""
+        tz_obj, tz_label = self._resolve_tz(tz)
         ref_now = _to_utc_datetime(now_utc)
         snapshot_path = get_latest_snapshot(self.snapshots_dir)
 
@@ -409,6 +555,7 @@ class AlertForecastService:
         kyiv_alerts_count = 0
         kyiv_active_now: Optional[bool] = None
         kyiv_latest_event_kyiv: Optional[str] = None
+        kyiv_latest_event_display: Optional[str] = None
 
         if snapshot_exists and snapshot_path is not None:
             snap_dt = parse_snapshot_timestamp(snapshot_path)
@@ -423,6 +570,9 @@ class AlertForecastService:
                     latest_row["started_at"] if kyiv_active_now else latest_row["finished_at"]
                 )
                 kyiv_latest_event_kyiv = latest_ev_ts.tz_convert(KYIV_TZ).strftime(
+                    "%Y-%m-%d %H:%M %Z"
+                )
+                kyiv_latest_event_display = latest_ev_ts.tz_convert(tz_obj).strftime(
                     "%Y-%m-%d %H:%M %Z"
                 )
 
@@ -484,6 +634,8 @@ class AlertForecastService:
             missing_models=missing_models,
             metadata=metadata,
             test_metrics=test_metrics,
+            display_timezone=tz_label,
+            kyiv_latest_event_display=kyiv_latest_event_display,
         )
 
     def history(
@@ -492,8 +644,10 @@ class AlertForecastService:
         refresh: bool = False,
         offline: bool = False,
         now_utc: Optional[datetime] = None,
+        tz: Optional[Union[str, tzinfo]] = None,
     ) -> Dict[str, Any]:
         """Return recent Kyiv alerts and neighbor oblast starts."""
+        tz_obj, tz_label = self._resolve_tz(tz)
         ref_now = _to_utc_datetime(now_utc)
         ref_ts = pd.Timestamp(ref_now)
         snapshot_path = get_latest_snapshot(self.snapshots_dir)
@@ -541,6 +695,10 @@ class AlertForecastService:
                     finished_at_kyiv=None if is_ongoing else fin.tz_convert(KYIV_TZ).strftime("%Y-%m-%d %H:%M"),
                     duration_minutes=None if is_ongoing else round(float(row["duration_minutes"]), 1),
                     is_ongoing=is_ongoing,
+                    started_at_display=st.tz_convert(tz_obj).strftime("%Y-%m-%d %H:%M"),
+                    finished_at_display=(
+                        None if is_ongoing else fin.tz_convert(tz_obj).strftime("%Y-%m-%d %H:%M")
+                    ),
                 )
             )
 
@@ -560,10 +718,12 @@ class AlertForecastService:
                             started_at_kyiv=st.tz_convert(KYIV_TZ).strftime("%Y-%m-%d %H:%M"),
                             started_at_utc=st.isoformat(),
                             minutes_ago=max(0.0, (ref_ts - st).total_seconds() / 60.0),
+                            started_at_display=st.tz_convert(tz_obj).strftime("%Y-%m-%d %H:%M"),
                         )
                     )
 
         return {
+            "display_timezone": tz_label,
             "snapshot_file": str(snapshot_path),
             "snapshot_time_utc": snap_dt.isoformat(),
             "volunteer_latest_event_utc": vol_latest,
@@ -579,15 +739,17 @@ class AlertForecastService:
         offline: bool = False,
         model_path: Optional[Union[str, Path]] = None,
         now_utc: Optional[datetime] = None,
+        tz: Optional[Union[str, tzinfo]] = None,
     ) -> ForecastResult:
         """Produce strictly causal [T, T+1h) forecast with freshness and staleness checks."""
+        tz_obj, tz_label = self._resolve_tz(tz)
         ref_now = _to_utc_datetime(now_utc)
         ref_ts = pd.Timestamp(ref_now)
-        t_utc = parse_user_timestamp(timestamp, now_utc=ref_now)
+        t_utc = parse_user_timestamp(timestamp, now_utc=ref_now, tz=tz_obj)
 
         if t_utc > ref_ts + pd.Timedelta(minutes=1):
             raise FutureTimestampError(
-                f"Момент T ({t_utc.tz_convert(KYIV_TZ).strftime('%Y-%m-%d %H:%M %Z')}) ще не настав.",
+                f"Момент T ({t_utc.tz_convert(tz_obj).strftime('%Y-%m-%d %H:%M %Z')}) ще не настав.",
                 hint="Вкажіть поточний або минулий момент часу (наприклад 'now', '18:00' або '-2h').",
             )
 
@@ -746,17 +908,15 @@ class AlertForecastService:
 
         known_alerts = alerts_df[alerts_df["started_at"] <= t_utc]
         active_started_kyiv: Optional[str] = None
+        active_started_display: Optional[str] = None
         if is_active and not known_alerts.empty:
             act_cands = known_alerts[
                 known_alerts["finished_at"].isna() | (known_alerts["finished_at"] > t_utc)
             ]
             if not act_cands.empty:
-                active_started_kyiv = (
-                    act_cands.sort_values("started_at")
-                    .iloc[-1]["started_at"]
-                    .tz_convert(KYIV_TZ)
-                    .strftime("%Y-%m-%d %H:%M")
-                )
+                latest_started_ts = act_cands.sort_values("started_at").iloc[-1]["started_at"]
+                active_started_kyiv = latest_started_ts.tz_convert(KYIV_TZ).strftime("%Y-%m-%d %H:%M")
+                active_started_display = latest_started_ts.tz_convert(tz_obj).strftime("%Y-%m-%d %H:%M")
 
         last_closed_dur_min = 0.0
         if not known_alerts.empty:
@@ -783,6 +943,7 @@ class AlertForecastService:
                         started_at_kyiv=st.tz_convert(KYIV_TZ).strftime("%H:%M"),
                         started_at_utc=st.isoformat(),
                         minutes_ago=max(0.0, (t_utc - st).total_seconds() / 60.0),
+                        started_at_display=st.tz_convert(tz_obj).strftime("%H:%M"),
                     )
                 )
 
@@ -805,6 +966,7 @@ class AlertForecastService:
                             started_at_kyiv=st.tz_convert(KYIV_TZ).strftime("%H:%M"),
                             started_at_utc=st.isoformat(),
                             minutes_ago=max(0.0, (t_utc - st).total_seconds() / 60.0),
+                            started_at_display=st.tz_convert(tz_obj).strftime("%H:%M"),
                         )
                     )
 
@@ -812,6 +974,8 @@ class AlertForecastService:
         t_kyiv = t_utc.tz_convert(KYIV_TZ)
         t_next_utc = t_utc + pd.Timedelta(hours=1)
         t_next_kyiv = t_kyiv + pd.Timedelta(hours=1)
+        t_disp = t_utc.tz_convert(tz_obj)
+        t_next_disp = t_next_utc.tz_convert(tz_obj)
 
         snap_age_min = max(0.0, (ref_ts - snap_ts).total_seconds() / 60.0)
 
@@ -834,6 +998,7 @@ class AlertForecastService:
                 hours_since_last_end=hours_since_end,
                 last_closed_duration_min=last_closed_dur_min,
                 minutes_last_24h=minutes_last_24h,
+                active_started_at_display=active_started_display,
             ),
             neighbor_activity=NeighborActivityInfo(
                 starts_last_1h=int(feats_dict["neighbor_starts_last_1h"]),
@@ -854,4 +1019,7 @@ class AlertForecastService:
             continuation_prob_1h=cont_prob_1h,
             all_clear_prob_1h=all_clear_prob_1h,
             warnings=warnings,
+            display_tz=tz_label,
+            moment_t_display=t_disp,
+            window_end_display=t_next_disp,
         )

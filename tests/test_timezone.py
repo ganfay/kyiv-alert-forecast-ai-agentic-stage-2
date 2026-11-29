@@ -1,13 +1,14 @@
 """Tests for timezone handling, Kyiv local time conversions, and DST transitions."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
+import pytest
 import zoneinfo
 
 from src.data.grid import make_hourly_grid
 from src.features.builder import build_feature_matrix
-from src.service import parse_user_timestamp
+from src.service import ForecastError, parse_user_timestamp, resolve_timezone
 
 KYIV_TZ = zoneinfo.ZoneInfo("Europe/Kyiv")
 
@@ -127,3 +128,48 @@ def test_parse_user_timestamp_dst_and_relative_formats():
     # Relative offset
     assert parse_user_timestamp("-2h", now_utc=ref_now) == pd.Timestamp("2026-10-12 14:00:00", tz="UTC")
     assert parse_user_timestamp("30m ago", now_utc=ref_now) == pd.Timestamp("2026-10-12 15:30:00", tz="UTC")
+
+
+def test_resolve_timezone_and_parse_with_custom_tz(monkeypatch):
+    """Custom --tz / KYIV_FORECAST_TZ must resolve zones, aliases, offsets, and midnight dates."""
+    tz_def, lbl_def = resolve_timezone(None)
+    assert lbl_def == "Europe/Kyiv"
+    assert tz_def == KYIV_TZ
+
+    for spec, expected_lbl in [
+        ("Europe/Warsaw", "Europe/Warsaw"),
+        ("europe/warsaw", "Europe/Warsaw"),
+        ("warsaw", "Europe/Warsaw"),
+        ("UTC", "UTC"),
+    ]:
+        _, lbl = resolve_timezone(spec)
+        assert lbl == expected_lbl
+
+    _, sys_lbl = resolve_timezone("system")
+    assert bool(sys_lbl)
+
+    tz_plus1, lbl_plus1 = resolve_timezone("+01:00")
+    assert lbl_plus1 == "UTC+01:00"
+    assert tz_plus1.utcoffset(None) == timedelta(hours=1)
+
+    tz_minus5, lbl_minus5 = resolve_timezone("-5")
+    assert lbl_minus5 == "UTC-05:00"
+    assert tz_minus5.utcoffset(None) == timedelta(hours=-5)
+
+    tz_plus2, lbl_plus2 = resolve_timezone("UTC+02:00")
+    assert lbl_plus2 == "UTC+02:00"
+    assert tz_plus2.utcoffset(None) == timedelta(hours=2)
+
+    monkeypatch.setenv("KYIV_FORECAST_TZ", "Europe/Warsaw")
+    _, env_lbl = resolve_timezone(None)
+    assert env_lbl == "Europe/Warsaw"
+    monkeypatch.delenv("KYIV_FORECAST_TZ")
+
+    # Midnight boundary: 22:20Z is 00:20 Nov 30 in Kyiv, but 23:20 Nov 29 in Warsaw
+    ref_midnight = datetime(2026, 11, 29, 22, 20, 0, tzinfo=timezone.utc)
+    assert parse_user_timestamp("23:15", now_utc=ref_midnight, tz="Europe/Warsaw") == pd.Timestamp(
+        "2026-11-29 22:15:00", tz="UTC"
+    )
+
+    with pytest.raises(ForecastError):
+        resolve_timezone("Invalid/Nowhere")

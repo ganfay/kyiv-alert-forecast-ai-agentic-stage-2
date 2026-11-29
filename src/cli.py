@@ -20,6 +20,7 @@ from src.service import (
     ForecastError,
     ForecastResult,
     SystemStatus,
+    resolve_timezone,
 )
 from src.train_and_evaluate import run_training
 
@@ -102,19 +103,32 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
     lines.append(pal.bold("🚨 KYIV AIR ALERT FORECAST  [T, T+1h)"))
     lines.append(pal.dim(sep))
 
+    disp_t = res.moment_t_display if res.moment_t_display is not None else res.moment_t_kyiv
+    disp_end = res.window_end_display if res.window_end_display is not None else res.window_end_kyiv
     win_kyiv = (
         f"{res.moment_t_kyiv.strftime('%Y-%m-%d')}  "
         f"{res.moment_t_kyiv.strftime('%H:%M')} -> {res.window_end_kyiv.strftime('%H:%M')} "
         f"{res.moment_t_kyiv.strftime('%Z')}"
     )
-    lines.append(f"  Вікно (Київ):   {pal.cyan(win_kyiv)}")
-    lines.append(f"  Момент T (UTC): {res.moment_t_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    if res.display_tz != "Europe/Kyiv":
+        disp_abbr = f" {disp_t.strftime('%Z')}" if disp_t.strftime("%Z") else ""
+        win_disp = f"{disp_t.strftime('%Y-%m-%d')}  {disp_t.strftime('%H:%M')} -> {disp_end.strftime('%H:%M')}{disp_abbr}"
+        lines.append(f"  Вікно ({res.display_tz}): {pal.cyan(win_disp)}")
+        lines.append(f"  Вікно (Київ):   {win_kyiv}")
+        if res.display_tz != "UTC":
+            lines.append(f"  Момент T (UTC): {res.moment_t_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    else:
+        lines.append(f"  Вікно (Київ):   {pal.cyan(win_kyiv)}")
+        lines.append(f"  Момент T (UTC): {res.moment_t_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
     lines.append(
         f"  Свіжість даних: знімок Київ Цифровий ({_format_age_uk(res.freshness.snapshot_age_minutes)})"
     )
 
     if res.kyiv_status.is_active:
-        started_str = f" з {res.kyiv_status.active_started_at_kyiv}" if res.kyiv_status.active_started_at_kyiv else ""
+        started_disp = (
+            res.kyiv_status.active_started_at_display or res.kyiv_status.active_started_at_kyiv
+        )
+        started_str = f" з {started_disp}" if started_disp else ""
         status_str = pal.red(
             f"🔴 ПОВІТРЯНА ТРИВОГА ТРИВАЄ вже {_format_duration_uk(res.kyiv_status.active_duration_min)}{started_str}"
         )
@@ -147,7 +161,7 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
             cont_bar = _render_gauge(res.continuation_prob_1h)
             cont_pct = f"{res.continuation_prob_1h * 100:5.1f}%"
             clear_pct = f"{res.all_clear_prob_1h * 100:.1f}%"
-            end_hhmm = res.window_end_kyiv.strftime("%H:%M")
+            end_hhmm = disp_end.strftime("%H:%M")
             lines.append(
                 f"  ⏳ Ще триватиме о {end_hhmm}: [{cont_bar}] {pal.bold(cont_pct)}  "
                 f"(шанс відбою за 1 год: {clear_pct})"
@@ -165,7 +179,7 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
     )
     if res.neighbor_activity.active_neighbors_now:
         act_desc = ", ".join(
-            f"{item.region} (з {item.started_at_kyiv}, {_format_duration_uk(item.minutes_ago)})"
+            f"{item.region} (з {item.started_at_display or item.started_at_kyiv}, {_format_duration_uk(item.minutes_ago)})"
             for item in res.neighbor_activity.active_neighbors_now
         )
         lines.append(pal.red(f"     🔴 Активні зараз (підтверджені): {act_desc}"))
@@ -178,8 +192,9 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
 
     if res.neighbor_activity.recent_starts_3h:
         for item in res.neighbor_activity.recent_starts_3h[:6]:
+            item_time = item.started_at_display or item.started_at_kyiv
             lines.append(
-                f"       • {item.region} — {_format_duration_uk(item.minutes_ago)} тому ({item.started_at_kyiv})"
+                f"       • {item.region} — {_format_duration_uk(item.minutes_ago)} тому ({item_time})"
             )
         extra = len(res.neighbor_activity.recent_starts_3h) - 6
         if extra > 0:
@@ -213,8 +228,9 @@ def render_status(st: SystemStatus, pal: _Palette) -> str:
             if st.kyiv_active_now
             else pal.green("🟢 ТИХО")
         )
+        latest_ev = st.kyiv_latest_event_display or st.kyiv_latest_event_kyiv
         lines.append(
-            f"     Записів тривог:     {st.kyiv_alerts_count}  |  Останній стан: {state_str} ({st.kyiv_latest_event_kyiv})"
+            f"     Записів тривог:     {st.kyiv_alerts_count}  |  Останній стан: {state_str} ({latest_ev})"
         )
     else:
         lines.append(f"  📦 Kyiv Digital HTML:  {pal.red('ВІДСУТНІЙ')} (запустіть `./kyiv-forecast sync`)")
@@ -266,23 +282,29 @@ def render_history(hist: dict, pal: _Palette) -> str:
     lines.append(pal.bold("📜 ОСТАННІ ПОДІЇ — КИЇВ ТА СУСІДНІ ОБЛАСТІ"))
     lines.append(pal.dim(sep))
     lines.append(f"  Знімок Kyiv Digital: {Path(hist['snapshot_file']).name} ({hist['snapshot_time_utc'][:19]}Z)")
+    disp_tz = hist.get("display_timezone", "Europe/Kyiv")
+    if disp_tz != "Europe/Kyiv":
+        lines.append(f"  Часова зона:        {disp_tz}")
     lines.append("")
     lines.append(pal.bold("  🔴 Тривоги в Києві:"))
     for item in hist["kyiv_alerts"]:
+        st_disp = item.get("started_at_display") or item["started_at_kyiv"]
         if item["is_ongoing"]:
-            lines.append(pal.red(f"    • {item['started_at_kyiv']}  ->  ТРИВАЄ ЗАРАЗ"))
+            lines.append(pal.red(f"    • {st_disp}  ->  ТРИВАЄ ЗАРАЗ"))
         else:
+            fin_disp = item.get("finished_at_display") or item["finished_at_kyiv"]
             dur = _format_duration_uk(item["duration_minutes"])
             lines.append(
-                f"    • {item['started_at_kyiv']}  ->  {item['finished_at_kyiv']}  ({dur})"
+                f"    • {st_disp}  ->  {fin_disp}  ({dur})"
             )
 
     lines.append("")
     lines.append(pal.bold("  🛰️  Останні старти в сусідніх областях:"))
     if hist["neighbor_starts"]:
         for item in hist["neighbor_starts"]:
+            st_disp = item.get("started_at_display") or item["started_at_kyiv"]
             lines.append(
-                f"    • {item['started_at_kyiv']}  |  {item['region']:<22} ({_format_age_uk(item['minutes_ago'])})"
+                f"    • {st_disp}  |  {item['region']:<22} ({_format_age_uk(item['minutes_ago'])})"
             )
     else:
         lines.append(pal.dim("    • Дані сусідніх областей відсутні."))
@@ -337,15 +359,45 @@ def _make_stderr_progress(pal: _Palette) -> ProgressCallback:
     return _callback
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _make_common_parser(suppress_defaults: bool = False) -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors.")
-    common.add_argument("-v", "--verbose", action="store_true", help="Show info logs on stderr.")
-    common.add_argument("--debug", action="store_true", help="Print full tracebacks on errors.")
+    common.add_argument(
+        "--tz",
+        "--timezone",
+        dest="timezone",
+        type=str,
+        default=argparse.SUPPRESS if suppress_defaults else None,
+        help="Часова зона для -t і відображення (напр. Europe/Warsaw, UTC, system, +01:00).",
+    )
+    common.add_argument(
+        "--no-color",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress_defaults else False,
+        help="Disable ANSI terminal colors.",
+    )
+    common.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress_defaults else False,
+        help="Show info logs on stderr.",
+    )
+    common.add_argument(
+        "--debug",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress_defaults else False,
+        help="Print full tracebacks on errors.",
+    )
+    return common
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    common_top = _make_common_parser(suppress_defaults=False)
+    common_sub = _make_common_parser(suppress_defaults=True)
 
     parser = argparse.ArgumentParser(
         prog="kyiv-forecast",
-        parents=[common],
+        parents=[common_top],
         description=(
             "Kyiv Air Alert Forecast [T, T+1h) — каузальний прогноз повітряної тривоги в Києві.\n"
             "Без підкоманди автоматично запускається `predict` (при першому запуску дані й моделі підтягуються самі)."
@@ -355,6 +407,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Приклади використання:\n"
             "  ./kyiv-forecast                          Прогноз на зараз (автозапуск з нуля або з кешу)\n"
             "  ./kyiv-forecast -t '18:30'               Прогноз на сьогодні 18:30 за Києвом\n"
+            "  ./kyiv-forecast --tz Europe/Warsaw -t '17:30'  Ввід і вивід у вибраній часовій зоні\n"
             "  ./kyiv-forecast -t '-2h' --offline       Офлайн-прогноз 2 години тому з кешу\n"
             "  ./kyiv-forecast -t '2026-10-12 18:00' --json\n"
             "  ./kyiv-forecast status                   Стан локального кешу та моделей\n"
@@ -370,7 +423,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # predict
     p_pred = subparsers.add_parser(
         "predict",
-        parents=[common],
+        parents=[common_sub],
         help="Прогноз ймовірності тривоги у вікні [T, T+1h) (за замовчуванням).",
     )
     p_pred.add_argument(
@@ -404,7 +457,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # status
     p_status = subparsers.add_parser(
         "status",
-        parents=[common],
+        parents=[common_sub],
         help="Перевірити стан локальних даних і готовність моделей.",
     )
     p_status.add_argument("--json", action="store_true", help="Вивести статус у форматі JSON.")
@@ -412,7 +465,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # sync
     p_sync = subparsers.add_parser(
         "sync",
-        parents=[common],
+        parents=[common_sub],
         help="Синхронізувати знімки Kyiv Digital та датасет сусідніх областей.",
     )
     p_sync.add_argument(
@@ -426,7 +479,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # history
     p_hist = subparsers.add_parser(
         "history",
-        parents=[common],
+        parents=[common_sub],
         help="Показати останні тривоги в Києві та старти у сусідніх областях.",
     )
     p_hist.add_argument(
@@ -448,7 +501,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # train
     p_train = subparsers.add_parser(
         "train",
-        parents=[common],
+        parents=[common_sub],
         help="Навчити всі моделі, оцінити на Test та оновити звіти й графіки.",
     )
     p_train.add_argument(
@@ -472,7 +525,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # reset
     p_reset = subparsers.add_parser(
         "reset",
-        parents=[common],
+        parents=[common_sub],
         help="Видалити локальний кеш даних і навчені моделі (чистий старт з нуля).",
     )
     p_reset.add_argument("--json", action="store_true", help="Вивести результат у форматі JSON.")
@@ -482,7 +535,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _normalize_argv(argv: List[str]) -> List[str]:
     known_cmds = {"predict", "status", "sync", "history", "train", "reset"}
-    value_flags = {"-t", "--timestamp", "--model-path", "--split-end", "-n", "--limit"}
+    value_flags = {
+        "-t",
+        "--timestamp",
+        "--tz",
+        "--timezone",
+        "--model-path",
+        "--split-end",
+        "-n",
+        "--limit",
+    }
     if not argv:
         return ["predict"]
     first = argv[0]
@@ -530,6 +592,8 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
     svc = service or AlertForecastService()
 
     try:
+        resolve_timezone(args.timezone)
+
         if cmd == "predict":
             progress_cb = _make_stderr_progress(pal)
             bootstrapped = False
@@ -559,6 +623,7 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
                 force_refresh=False if bootstrapped else args.force_refresh,
                 offline=args.offline,
                 model_path=args.model_path,
+                tz=args.timezone,
             )
             if args.json:
                 print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
@@ -567,7 +632,7 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
             return 0
 
         if cmd == "status":
-            st = svc.status()
+            st = svc.status(tz=args.timezone)
             if args.json:
                 print(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
             else:
@@ -576,7 +641,11 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
 
         if cmd == "sync":
             print("⏳ Синхронізація Kyiv Digital та eTryvoga...", file=sys.stderr, flush=True)
-            st = svc.sync(force=args.force, progress_callback=_make_stderr_progress(pal))
+            st = svc.sync(
+                force=args.force,
+                progress_callback=_make_stderr_progress(pal),
+                tz=args.timezone,
+            )
             if args.json:
                 print(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
             else:
@@ -584,7 +653,12 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
             return 0
 
         if cmd == "history":
-            hist = svc.history(limit=args.limit, refresh=args.refresh, offline=args.offline)
+            hist = svc.history(
+                limit=args.limit,
+                refresh=args.refresh,
+                offline=args.offline,
+                tz=args.timezone,
+            )
             if args.json:
                 print(json.dumps(hist, indent=2, ensure_ascii=False))
             else:
