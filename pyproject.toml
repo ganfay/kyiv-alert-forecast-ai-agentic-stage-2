@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kyiv-alert-forecast"
-version = "0.2.0"
+version = "0.3.0"
 description = "Leakage-safe causal ML system forecasting Kyiv air raid alert probability in [T, T+1h)"
 readme = "README.md"
 requires-python = ">=3.10"

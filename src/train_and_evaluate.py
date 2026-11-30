@@ -13,6 +13,12 @@ Evaluates models on the Test split (last 28 days by default: 2026-09-14 to 2026-
   2. Continuation Rolling 14d
   3. Continuation Logistic Regression
   4. Continuation LightGBM (AlertContinuationModel)
+
+Kyiv-only twins of the LightGBM models (no volunteer neighbor features) are trained too:
+the service switches to them when the neighbor dataset lags behind T.
+
+After evaluation the served models are refit on all available data (production refit),
+so live forecasts are never frozen on the evaluation split.
 """
 
 import argparse
@@ -22,7 +28,7 @@ import logging
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure repository root is on sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -36,7 +42,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.calibration import calibration_curve
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -45,8 +50,6 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 from src.data.fetcher import (
     DEFAULT_SNAPSHOTS_DIR,
@@ -67,16 +70,16 @@ from src.data.grid import (
     split_time_series,
 )
 from src.data.parser import parse_kyiv_digital_html, parse_volunteer_neighbor_starts
-from src.features.builder import build_feature_matrix
+from src.features.builder import NEIGHBOR_FEATURE_COLUMNS, build_feature_matrix
 from src.models import (
     AlertContinuationModel,
     CalibratedLightGBM,
     ClimatologyBaseline,
+    ContinuationLogisticModel,
     LogisticRegressionModel,
     PersistenceBaseline,
     RollingClimatologyBaseline,
 )
-from src.models.lgbm import NON_TREE_CONT_COLS
 
 logger = logging.getLogger(__name__)
 
@@ -145,12 +148,27 @@ def _resolve_split_boundaries(
     return TRAIN_START, VAL_START, TEST_START, TEST_END
 
 
-def _prep_cont_lr_df(X: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    df = X[cols].copy()
-    for col in cols:
-        if col not in {"hour_sin", "hour_cos", "is_weekend_kyiv"}:
-            df[col] = np.log1p(np.maximum(0.0, df[col].to_numpy(dtype=float)))
-    return df
+# Files the service loads at inference time (all produced by fit_model_suite).
+SERVED_MODEL_FILES: Dict[str, str] = {
+    "LightGBM": "lightgbm_calibrated.joblib",
+    "LightGBM_KyivOnly": "lightgbm_calibrated_kyiv_only.joblib",
+    "ContinuationLightGBM": "continuation_lightgbm.joblib",
+    "ContinuationLightGBM_KyivOnly": "continuation_lightgbm_kyiv_only.joblib",
+    "ContinuationLogistic": "continuation_logistic.joblib",
+    "Climatology": "climatology_baseline.joblib",
+    "RollingClimatology": "rolling_climatology_baseline.joblib",
+    "Persistence": "persistence_baseline.joblib",
+    "LogisticRegression": "logistic_regression.joblib",
+}
+
+ONSET_MODEL_NAMES = (
+    "Climatology",
+    "RollingClimatology",
+    "Persistence",
+    "LogisticRegression",
+    "LightGBM",
+    "LightGBM_KyivOnly",
+)
 
 
 def _stage(msg: str) -> None:
@@ -158,27 +176,13 @@ def _stage(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def run_training(
+def load_datasets(
     refresh: bool = False,
-    latest: bool = False,
-    split_end: Optional[str] = None,
     snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
     volunteer_path: Path = DEFAULT_VOLUNTEER_CSV,
-    reports_dir: Path = PROJECT_ROOT / "reports",
     progress_callback: Optional[ProgressCallback] = None,
-    quiet: bool = False,
-) -> Dict[str, Any]:
-    """Run full data ingestion, feature extraction, training, evaluation, and plotting."""
-    figures_dir = Path(reports_dir) / "figures"
-    figures_dir.mkdir(parents=True, exist_ok=True)
-    models_dir = Path(reports_dir) / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    metrics_path = Path(reports_dir) / "metrics_test.json"
-
-    # 1. Ingest & Sync Data
-    t_stage = time.perf_counter()
-    _stage("⏳ [1/4] Завантаження та синхронізація датасетів...")
-    logger.info("Syncing datasets (refresh=%s)...", refresh)
+) -> Tuple[Path, pd.Timestamp, pd.DataFrame, pd.DataFrame]:
+    """Sync and parse both datasets; returns (snapshot_path, snapshot_ts, kyiv_alerts, neighbor_starts)."""
     snapshot, neighbor_csv = sync_datasets(
         snapshots_dir=snapshots_dir,
         volunteer_path=volunteer_path,
@@ -186,309 +190,156 @@ def run_training(
         progress_callback=progress_callback,
     )
     snap_ts = pd.Timestamp(parse_snapshot_timestamp(snapshot))
-
     alerts_df = parse_kyiv_digital_html(snapshot)
     neighbor_df = parse_volunteer_neighbor_starts(neighbor_csv)
     if alerts_df.empty:
         raise RuntimeError(f"Parsed 0 Kyiv alerts from snapshot {snapshot}.")
     if neighbor_df.empty:
         raise RuntimeError(f"Parsed 0 neighbor alert starts from {neighbor_csv}.")
+    return snapshot, snap_ts, alerts_df, neighbor_df
 
-    logger.info(
-        "Parsed %d Kyiv alerts (snapshot %s) and %d neighbor starts.",
-        len(alerts_df),
-        snap_ts.isoformat(),
-        len(neighbor_df),
-    )
-    _stage(
-        f"✓ [1/4] Дані готові: {len(alerts_df)} тривог Києва, "
-        f"{len(neighbor_df)} стартів сусідів ({time.perf_counter() - t_stage:.1f}s)"
-    )
 
-    # 2. Build Grid & Targets + Causal Feature Matrix
-    t_stage = time.perf_counter()
-    neighbor_max_ts = neighbor_df["started_at"].max()
-    train_start, val_start, test_start, test_end = _resolve_split_boundaries(
-        snap_ts, neighbor_max_ts=neighbor_max_ts, latest=latest, split_end=split_end
-    )
-    logger.info("Building hourly grid [%s to %s)...", train_start, test_end)
-    grid = make_hourly_grid(train_start, test_end)
-    _stage(f"⏳ [2/4] Побудова каузальних фіч для {len(grid)} годин...")
-    y_all = compute_target(grid, alerts_df, snapshot_time_utc=snap_ts)
-    y_cont_all = compute_continuation_target(grid, alerts_df, snapshot_time_utc=snap_ts)
+def build_dataset(
+    alerts_df: pd.DataFrame,
+    neighbor_df: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    snap_ts: pd.Timestamp,
+) -> pd.DataFrame:
+    """Hourly causal feature matrix over [start, end) with ``target`` and ``target_cont`` columns."""
+    grid = make_hourly_grid(start, end)
+    df_all = build_feature_matrix(grid, alerts_df, neighbor_df)
+    df_all["target"] = compute_target(grid, alerts_df, snapshot_time_utc=snap_ts)
+    df_all["target_cont"] = compute_continuation_target(grid, alerts_df, snapshot_time_utc=snap_ts)
+    return df_all
 
-    logger.info("Extracting causal features for %d hourly steps...", len(grid))
-    X_all = build_feature_matrix(grid, alerts_df, neighbor_df)
 
-    df_all = X_all.copy()
-    df_all["target"] = y_all
-    df_all["target_cont"] = y_cont_all
+def _xy(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series, pd.Series]:
+    return df.drop(columns=["target", "target_cont"]), df["target"], df["target_cont"]
 
-    # 4. Strict Chronological Split
-    logger.info("Splitting dataset into Train, Val, Test...")
-    train_df, val_df, test_df = split_time_series(
-        df_all,
-        train_start=train_start,
-        val_start=val_start,
-        test_start=test_start,
-        test_end=test_end,
+
+def rolling_continuation_rate(df_all: pd.DataFrame, fallback: float) -> pd.Series:
+    """Causal rolling 14d continuation rate from completed active hours [T-336h, T-1h]."""
+    act = (df_all["kyiv_is_active_at_T"] == 1).astype(float)
+    hit = ((df_all["kyiv_is_active_at_T"] == 1) & (df_all["target_cont"] == 1)).astype(float)
+    return (
+        (
+            hit.shift(1).rolling(336, min_periods=12).sum()
+            / act.shift(1).rolling(336, min_periods=12).sum().replace(0, np.nan)
+        )
+        .fillna(fallback)
+        .clip(0.05, 0.95)
     )
 
-    drop_targets = ["target", "target_cont"]
-    X_train, y_train, y_cont_train = (
-        train_df.drop(columns=drop_targets),
-        train_df["target"],
-        train_df["target_cont"],
-    )
-    X_val, y_val, y_cont_val = (
-        val_df.drop(columns=drop_targets),
-        val_df["target"],
-        val_df["target_cont"],
-    )
-    X_test, y_test, y_cont_test = (
-        test_df.drop(columns=drop_targets),
-        test_df["target"],
-        test_df["target_cont"],
-    )
 
-    logger.info(
-        "Train: %d hours (pos: %.1f%%) | Val: %d hours (pos: %.1f%%) | Test: %d hours (pos: %.1f%%)",
-        len(X_train),
-        y_train.mean() * 100,
-        len(X_val),
-        y_val.mean() * 100,
-        len(X_test),
-        y_test.mean() * 100,
-    )
-    _stage(
-        f"✓ [2/4] Матрицю фіч побудовано ({X_all.shape[1]} фіч, "
-        f"{time.perf_counter() - t_stage:.1f}s)"
-    )
+def fit_model_suite(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    yc_train: pd.Series,
+    X_val: pd.DataFrame,
+    y_val: pd.Series,
+    yc_val: pd.Series,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Fit every onset and continuation model on Train (tuning on Val, refit on Train + Val)."""
+    models: Dict[str, Any] = {}
+    tuning: Dict[str, Any] = {}
 
-    # 5. Fit Models for [T, T+1h)
-    t_stage = time.perf_counter()
-    _stage("⏳ [3/4] Навчання та калібрування моделей (Baselines, Logistic, LightGBM + Continuation)...")
-    models = {}
+    models["Climatology"] = ClimatologyBaseline().fit(X_train, y_train)
+    models["RollingClimatology"] = RollingClimatologyBaseline().fit(X_train, y_train)
+    models["Persistence"] = PersistenceBaseline().fit(X_train, y_train)
+    models["LogisticRegression"] = LogisticRegressionModel().fit_and_calibrate(X_train, y_train, X_val, y_val)
 
-    logger.info("Fitting Climatology baseline...")
-    clim = ClimatologyBaseline().fit(X_train, y_train)
-    models["Climatology"] = clim
+    for name, excl in (("LightGBM", None), ("LightGBM_KyivOnly", NEIGHBOR_FEATURE_COLUMNS)):
+        m = CalibratedLightGBM(exclude_cols=excl)
+        tuning[f"onset_{name}"] = m.fit_and_tune(X_train, y_train, X_val, y_val)
+        models[name] = m
 
-    logger.info("Fitting Rolling Climatology (14d) baseline...")
-    rclim = RollingClimatologyBaseline().fit(X_train, y_train)
-    models["RollingClimatology"] = rclim
+    for name, excl in (
+        ("ContinuationLightGBM", None),
+        ("ContinuationLightGBM_KyivOnly", NEIGHBOR_FEATURE_COLUMNS),
+    ):
+        m = AlertContinuationModel(exclude_cols=excl)
+        tuning[f"cont_{name}"] = m.fit_and_tune(X_train, yc_train, X_val, yc_val)
+        models[name] = m
 
-    logger.info("Fitting Persistence baseline...")
-    pers = PersistenceBaseline().fit(X_train, y_train)
-    models["Persistence"] = pers
+    X_trva = pd.concat([X_train, X_val])
+    yc_trva = pd.concat([yc_train, yc_val])
+    models["ContinuationLogistic"] = ContinuationLogisticModel().fit(X_trva, yc_trva)
 
-    logger.info("Fitting pure-onset Logistic Regression...")
-    lr = LogisticRegressionModel().fit_and_calibrate(X_train, y_train, X_val, y_val)
-    models["LogisticRegression"] = lr
+    act_tr = (X_train["kyiv_is_active_at_T"] == 1).to_numpy()
+    models["cont_clim_rate"] = float(yc_train.loc[act_tr].mean()) if act_tr.any() else 0.5
+    return models, tuning
 
-    logger.info("Fitting, tuning, and calibrating pure-onset LightGBM...")
-    lgbm = CalibratedLightGBM()
-    tune_res = lgbm.fit_and_tune(X_train, y_train, X_val, y_val)
-    logger.info("LightGBM best validation result: %s", tune_res)
-    models["LightGBM"] = lgbm
 
-    # 6. Fit Subset B Continuation Models (active at T -> still active at T+1h)
-    logger.info("Fitting AlertContinuationModel for Subset B (active at T -> still active at T+1h)...")
-    cont_lgbm = AlertContinuationModel()
-    cont_tune_res = cont_lgbm.fit_and_tune(X_train, y_cont_train, X_val, y_cont_val)
-    logger.info("Continuation LightGBM result: %s", cont_tune_res)
+def evaluate_suite(
+    models: Dict[str, Any],
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    yc_test: pd.Series,
+    roll_cont_test: pd.Series,
+) -> Dict[str, Any]:
+    """Score every model on Test: overall, Subset A (onset) and Subset B (continuation)."""
+    test_preds = {name: models[name].predict_proba(X_test) for name in ONSET_MODEL_NAMES}
+    mask_inactive = (X_test["kyiv_is_active_at_T"] == 0).to_numpy()
+    mask_active = ~mask_inactive
+    y_arr = y_test.to_numpy()
 
-    # Save model artifacts
-    joblib.dump(lgbm, models_dir / "lightgbm_calibrated.joblib")
-    joblib.dump(cont_lgbm, models_dir / "continuation_lightgbm.joblib")
-    joblib.dump(clim, models_dir / "climatology_baseline.joblib")
-    joblib.dump(rclim, models_dir / "rolling_climatology_baseline.joblib")
-    joblib.dump(pers, models_dir / "persistence_baseline.joblib")
-    joblib.dump(lr, models_dir / "logistic_regression.joblib")
-    _stage(f"✓ [3/4] Моделі навчено та збережено ({time.perf_counter() - t_stage:.1f}s)")
-
-    # 7. Evaluate on Test Split
-    t_stage = time.perf_counter()
-    _stage(f"⏳ [4/4] Оцінка на Test ({len(X_test)} год) та побудова графіків...")
-    logger.info("Evaluating all models on Test split (%s to %s)...", test_start, test_end)
-    test_preds = {name: m.predict_proba(X_test) for name, m in models.items()}
-
-    clim_test_brier = brier_score_loss(y_test, test_preds["Climatology"], pos_label=1)
-    rclim_test_brier = brier_score_loss(y_test, test_preds["RollingClimatology"], pos_label=1)
-
-    mask_inactive = (X_test["kyiv_is_active_at_T"] == 0).values
-    mask_active = (X_test["kyiv_is_active_at_T"] == 1).values
-
-    clim_inact_brier = brier_score_loss(
-        y_test[mask_inactive], test_preds["Climatology"][mask_inactive], pos_label=1
-    )
-    rclim_inact_brier = brier_score_loss(
-        y_test[mask_inactive], test_preds["RollingClimatology"][mask_inactive], pos_label=1
+    clim_b = brier_score_loss(y_arr, test_preds["Climatology"], pos_label=1)
+    rclim_b = brier_score_loss(y_arr, test_preds["RollingClimatology"], pos_label=1)
+    clim_ib = brier_score_loss(y_arr[mask_inactive], test_preds["Climatology"][mask_inactive], pos_label=1)
+    rclim_ib = brier_score_loss(
+        y_arr[mask_inactive], test_preds["RollingClimatology"][mask_inactive], pos_label=1
     )
 
-    results_overall = {}
-    results_inactive = {}
+    overall, onset = {}, {}
     for name, p in test_preds.items():
-        results_overall[name] = compute_metrics(
-            y_test.values,
-            p,
-            climatology_brier=clim_test_brier,
-            rolling_clim_brier=rclim_test_brier,
-        )
-        results_inactive[name] = compute_metrics(
-            y_test.values[mask_inactive],
-            p[mask_inactive],
-            climatology_brier=clim_inact_brier,
-            rolling_clim_brier=rclim_inact_brier,
+        overall[name] = compute_metrics(y_arr, p, climatology_brier=clim_b, rolling_clim_brier=rclim_b)
+        onset[name] = compute_metrics(
+            y_arr[mask_inactive], p[mask_inactive], climatology_brier=clim_ib, rolling_clim_brier=rclim_ib
         )
 
-    # Evaluate Subset B Continuation models on active hours
-    mask_tr_act = (X_train["kyiv_is_active_at_T"] == 1).to_numpy()
-    mask_va_act = (X_val["kyiv_is_active_at_T"] == 1).to_numpy()
-    X_te_act = X_test.loc[mask_active]
-    y_te_cont = y_cont_test.loc[mask_active].to_numpy()
+    continuation: Dict[str, Any] = {}
+    if mask_active.sum() > 0:
+        X_act = X_test.loc[mask_active]
+        y_c = yc_test.loc[mask_active].to_numpy()
+        cont_preds = {
+            "ContinuationClimatology": np.full(len(X_act), models["cont_clim_rate"], dtype=float),
+            "ContinuationRolling14d": roll_cont_test.loc[X_act.index].to_numpy(),
+            "ContinuationLogistic": models["ContinuationLogistic"].predict_proba(X_act),
+            "ContinuationLightGBM": models["ContinuationLightGBM"].predict_proba(X_act),
+            "ContinuationLightGBM_KyivOnly": models["ContinuationLightGBM_KyivOnly"].predict_proba(X_act),
+        }
+        cc_b = brier_score_loss(y_c, cont_preds["ContinuationClimatology"], pos_label=1)
+        cr_b = brier_score_loss(y_c, cont_preds["ContinuationRolling14d"], pos_label=1)
+        continuation = {
+            name: compute_metrics(y_c, p, climatology_brier=cc_b, rolling_clim_brier=cr_b)
+            for name, p in cont_preds.items()
+        }
 
-    p_cont_hist = float(y_cont_train.loc[mask_tr_act].mean()) if mask_tr_act.any() else 0.5
-    cont_preds = {
-        "ContinuationClimatology": np.full(len(X_te_act), p_cont_hist, dtype=float),
+    return {
+        "overall": overall,
+        "new_alert_onset": onset,
+        "alert_continuation_1h": continuation,
+        "test_preds": test_preds,
+        "mask_inactive": mask_inactive,
     }
 
-    # Causal rolling 14d continuation rate from completed active hours [T-336h, T-1h]
-    act_mask_all = (df_all["kyiv_is_active_at_T"] == 1).astype(float)
-    cont_hit_all = ((df_all["kyiv_is_active_at_T"] == 1) & (df_all["target_cont"] == 1)).astype(float)
-    roll_cont_series = (
-        cont_hit_all.shift(1).rolling(336, min_periods=12).sum()
-        / act_mask_all.shift(1).rolling(336, min_periods=12).sum().replace(0, np.nan)
-    ).fillna(p_cont_hist).clip(0.05, 0.95)
-    cont_preds["ContinuationRolling14d"] = roll_cont_series.loc[X_te_act.index].to_numpy()
 
-    # Continuation Logistic Regression
-    cont_lr_cols = [
-        c
-        for c in X_train.columns
-        if c not in NON_TREE_CONT_COLS and c not in {"hour_of_day_kyiv", "day_of_week_kyiv"}
-    ]
-    X_trva_act = pd.concat([X_train.loc[mask_tr_act], X_val.loc[mask_va_act]])
-    y_trva_cont = pd.concat([y_cont_train.loc[mask_tr_act], y_cont_val.loc[mask_va_act]])
-    cont_lr = Pipeline(
-        [
-            ("scaler", StandardScaler()),
-            ("clf", LogisticRegression(C=0.2, max_iter=1000, random_state=42)),
-        ]
-    )
-    cont_lr.fit(_prep_cont_lr_df(X_trva_act, cont_lr_cols), y_trva_cont)
-    cont_preds["ContinuationLogistic"] = np.clip(
-        cont_lr.predict_proba(_prep_cont_lr_df(X_te_act, cont_lr_cols))[:, 1],
-        1e-6,
-        1.0 - 1e-6,
-    )
-    cont_preds["ContinuationLightGBM"] = cont_lgbm.predict_proba(X_te_act)
+def save_models(models: Dict[str, Any], models_dir: Path) -> None:
+    models_dir.mkdir(parents=True, exist_ok=True)
+    for name, fname in SERVED_MODEL_FILES.items():
+        joblib.dump(models[name], models_dir / fname)
 
-    cont_clim_brier = brier_score_loss(y_te_cont, cont_preds["ContinuationClimatology"], pos_label=1)
-    cont_roll_brier = brier_score_loss(y_te_cont, cont_preds["ContinuationRolling14d"], pos_label=1)
-    results_continuation = {
-        name: compute_metrics(
-            y_te_cont,
-            p,
-            climatology_brier=cont_clim_brier,
-            rolling_clim_brier=cont_roll_brier,
-        )
-        for name, p in cont_preds.items()
-    }
 
-    # 8. Print Terminal Summary Tables
-    if not quiet:
-        print("\n" + "=" * 102)
-        print(
-            f"TEST EVALUATION REPORT ({test_start.strftime('%Y-%m-%d %H:%M')} to "
-            f"{test_end.strftime('%Y-%m-%d %H:%M')} UTC, {len(X_test)} HOURS)"
-        )
-        print("=" * 102)
-
-        print(f"\n--- 1. OVERALL TEST METRICS [T, T+1h) (ALL {len(X_test)} HOURS) ---")
-        df_res_overall = pd.DataFrame(results_overall).T
-        print(
-            df_res_overall[
-                [
-                    "brier_score",
-                    "brier_skill_score",
-                    "bss_vs_rolling_clim",
-                    "roc_auc",
-                    "pr_auc",
-                    "log_loss",
-                ]
-            ].to_string()
-        )
-
-        print(
-            f"\n--- 2. SUBSET A: NEW ALERT ONSET (kyiv_is_active_at_T == 0) "
-            f"[N = {mask_inactive.sum()} hours] ---"
-        )
-        df_res_inactive = pd.DataFrame(results_inactive).T
-        print(
-            df_res_inactive[
-                [
-                    "brier_score",
-                    "brier_skill_score",
-                    "bss_vs_rolling_clim",
-                    "roc_auc",
-                    "pr_auc",
-                    "log_loss",
-                    "positive_rate",
-                ]
-            ].to_string()
-        )
-
-        print(
-            f"\n--- 3. SUBSET B: ALERT CONTINUATION AT T+1h (kyiv_is_active_at_T == 1) "
-            f"[N = {mask_active.sum()} hours] ---"
-        )
-        df_res_cont = pd.DataFrame(results_continuation).T
-        print(
-            df_res_cont[
-                [
-                    "brier_score",
-                    "brier_skill_score",
-                    "bss_vs_rolling_clim",
-                    "roc_auc",
-                    "pr_auc",
-                    "log_loss",
-                    "positive_rate",
-                ]
-            ].to_string()
-        )
-
-    # Save metrics JSON & model metadata
-    metrics_summary = {
-        "overall": results_overall,
-        "new_alert_onset": results_inactive,
-        "alert_continuation_1h": results_continuation,
-        "tuning_onset": tune_res,
-        "tuning_continuation": cont_tune_res,
-    }
-    metrics_path.write_text(json.dumps(metrics_summary, indent=2), encoding="utf-8")
-
-    metadata = {
-        "trained_at_utc": datetime.now(timezone.utc).isoformat(),
-        "snapshot_file": snapshot.name,
-        "snapshot_time_utc": snap_ts.isoformat(),
-        "train_start": train_start.isoformat(),
-        "val_start": val_start.isoformat(),
-        "test_start": test_start.isoformat(),
-        "test_end": test_end.isoformat(),
-        "n_features": len(X_train.columns),
-        "feature_names": list(X_train.columns),
-        "brier_test": results_overall["LightGBM"]["brier_score"],
-        "roc_auc_test": results_overall["LightGBM"]["roc_auc"],
-        "onset_brier_test": results_inactive["LightGBM"]["brier_score"],
-        "onset_roc_auc_test": results_inactive["LightGBM"]["roc_auc"],
-        "onset_bss_vs_rolling_clim": results_inactive["LightGBM"]["bss_vs_rolling_clim"],
-        "continuation_brier_test": results_continuation["ContinuationLightGBM"]["brier_score"],
-        "continuation_roc_auc_test": results_continuation["ContinuationLightGBM"]["roc_auc"],
-    }
-    (models_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-
-    # 9. Generate & Save Figures
+def _save_figures(
+    figures_dir: Path,
+    y_test: pd.Series,
+    test_preds: Dict[str, np.ndarray],
+    mask_inactive: np.ndarray,
+    lgbm: CalibratedLightGBM,
+    test_end: pd.Timestamp,
+) -> Tuple[Path, Path, Path, Path]:
+    """Render ROC/PR, calibration, feature importance and timeline figures."""
     logger.info("Generating figures in %s...", figures_dir)
     plt.style.use(
         "seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default"
@@ -612,10 +463,179 @@ def run_training(
     fig4_path = figures_dir / "timeline_actual_vs_pred.png"
     plt.savefig(fig4_path, dpi=200)
     plt.close()
+    return fig1_path, fig2_path, fig3_path, fig4_path
 
-    _stage(
-        f"✓ [4/4] Готово! Метрики та 4 графіки збережено ({time.perf_counter() - t_stage:.1f}s)"
+
+def _print_table(title: str, results: Dict[str, Any], cols: List[str]) -> None:
+    print(title)
+    print(pd.DataFrame(results).T[cols].to_string())
+
+
+def run_training(
+    refresh: bool = False,
+    latest: bool = False,
+    split_end: Optional[str] = None,
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+    volunteer_path: Path = DEFAULT_VOLUNTEER_CSV,
+    reports_dir: Path = PROJECT_ROOT / "reports",
+    progress_callback: Optional[ProgressCallback] = None,
+    quiet: bool = False,
+    production_refit: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate all models on a chronological Test split, then refit served models on all data.
+
+    With ``production_refit=False`` the evaluation models themselves are served.
+    """
+    figures_dir = Path(reports_dir) / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    models_dir = Path(reports_dir) / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = Path(reports_dir) / "metrics_test.json"
+    n_steps = 5 if production_refit else 4
+
+    # 1. Ingest & Sync Data
+    t_stage = time.perf_counter()
+    _stage(f"⏳ [1/{n_steps}] Завантаження та синхронізація датасетів...")
+    snapshot, snap_ts, alerts_df, neighbor_df = load_datasets(
+        refresh, snapshots_dir, volunteer_path, progress_callback
     )
+    logger.info(
+        "Parsed %d Kyiv alerts (snapshot %s) and %d neighbor starts.",
+        len(alerts_df),
+        snap_ts.isoformat(),
+        len(neighbor_df),
+    )
+    _stage(
+        f"✓ [1/{n_steps}] Дані готові: {len(alerts_df)} тривог Києва, "
+        f"{len(neighbor_df)} стартів сусідів ({time.perf_counter() - t_stage:.1f}s)"
+    )
+
+    # 2. Grid, targets, causal features
+    t_stage = time.perf_counter()
+    neighbor_max_ts = neighbor_df["started_at"].max()
+    train_start, val_start, test_start, test_end = _resolve_split_boundaries(
+        snap_ts, neighbor_max_ts=neighbor_max_ts, latest=latest, split_end=split_end
+    )
+    _stage(f"⏳ [2/{n_steps}] Побудова каузальних фіч для {len(make_hourly_grid(train_start, test_end))} годин...")
+    df_all = build_dataset(alerts_df, neighbor_df, train_start, test_end, snap_ts)
+    train_df, val_df, test_df = split_time_series(
+        df_all, train_start=train_start, val_start=val_start, test_start=test_start, test_end=test_end
+    )
+    X_train, y_train, yc_train = _xy(train_df)
+    X_val, y_val, yc_val = _xy(val_df)
+    X_test, y_test, yc_test = _xy(test_df)
+    logger.info(
+        "Train: %d hours (pos: %.1f%%) | Val: %d hours (pos: %.1f%%) | Test: %d hours (pos: %.1f%%)",
+        len(X_train), y_train.mean() * 100, len(X_val), y_val.mean() * 100, len(X_test), y_test.mean() * 100,
+    )
+    _stage(
+        f"✓ [2/{n_steps}] Матрицю фіч побудовано ({X_train.shape[1]} фіч, "
+        f"{time.perf_counter() - t_stage:.1f}s)"
+    )
+
+    # 3. Fit evaluation models
+    t_stage = time.perf_counter()
+    _stage(f"⏳ [3/{n_steps}] Навчання та калібрування моделей (Baselines, Logistic, LightGBM + Continuation)...")
+    eval_models, tuning = fit_model_suite(X_train, y_train, yc_train, X_val, y_val, yc_val)
+    _stage(f"✓ [3/{n_steps}] Моделі навчено ({time.perf_counter() - t_stage:.1f}s)")
+
+    # 4. Evaluate on Test
+    t_stage = time.perf_counter()
+    _stage(f"⏳ [4/{n_steps}] Оцінка на Test ({len(X_test)} год) та побудова графіків...")
+    roll_cont = rolling_continuation_rate(df_all, eval_models["cont_clim_rate"])
+    ev = evaluate_suite(eval_models, X_test, y_test, yc_test, roll_cont)
+    results_overall = ev["overall"]
+    results_inactive = ev["new_alert_onset"]
+    results_continuation = ev["alert_continuation_1h"]
+    mask_inactive = ev["mask_inactive"]
+
+    if not quiet:
+        cols = ["brier_score", "brier_skill_score", "bss_vs_rolling_clim", "roc_auc", "pr_auc", "log_loss"]
+        print("\n" + "=" * 102)
+        print(
+            f"TEST EVALUATION REPORT ({test_start.strftime('%Y-%m-%d %H:%M')} to "
+            f"{test_end.strftime('%Y-%m-%d %H:%M')} UTC, {len(X_test)} HOURS)"
+        )
+        print("=" * 102)
+        _print_table(
+            f"\n--- 1. OVERALL [T, T+1h) (ALL {len(X_test)} HOURS; active hours are trivially 1.0) ---",
+            results_overall,
+            cols,
+        )
+        _print_table(
+            f"\n--- 2. SUBSET A: NEW ALERT ONSET (kyiv_is_active_at_T == 0) [N = {mask_inactive.sum()} hours] ---",
+            results_inactive,
+            cols + ["positive_rate"],
+        )
+        if results_continuation:
+            _print_table(
+                f"\n--- 3. SUBSET B: ALERT CONTINUATION AT T+1h [N = {(~mask_inactive).sum()} hours] ---",
+                results_continuation,
+                cols + ["positive_rate"],
+            )
+
+    metrics_summary = {
+        "test_window_utc": [test_start.isoformat(), test_end.isoformat()],
+        "overall": results_overall,
+        "new_alert_onset": results_inactive,
+        "alert_continuation_1h": results_continuation,
+        "tuning": tuning,
+    }
+    metrics_path.write_text(json.dumps(metrics_summary, indent=2), encoding="utf-8")
+    fig_paths = _save_figures(
+        figures_dir, y_test, ev["test_preds"], mask_inactive, eval_models["LightGBM"], test_end
+    )
+    _stage(f"✓ [4/{n_steps}] Метрики та 4 графіки збережено ({time.perf_counter() - t_stage:.1f}s)")
+
+    # 5. Production refit on all available data (Val = most recent 28 days, then Train + Val refit)
+    served_models = eval_models
+    served_train_end = test_start
+    served_val_start = val_start
+    if production_refit:
+        t_stage = time.perf_counter()
+        _stage(f"⏳ [5/{n_steps}] Перенавчання робочих моделей на всіх даних до кінця спостережень...")
+        p_train_start, p_val_start, _, p_end = compute_dynamic_splits(
+            snap_ts, neighbor_max_ts=neighbor_max_ts, train_start=train_start, val_days=28, test_days=0
+        )
+        df_prod = build_dataset(alerts_df, neighbor_df, p_train_start, p_end, snap_ts)
+        p_tr, p_va, _ = split_time_series(
+            df_prod, train_start=p_train_start, val_start=p_val_start, test_start=p_end, test_end=p_end
+        )
+        Xp_tr, yp_tr, ycp_tr = _xy(p_tr)
+        Xp_va, yp_va, ycp_va = _xy(p_va)
+        served_models, prod_tuning = fit_model_suite(Xp_tr, yp_tr, ycp_tr, Xp_va, yp_va, ycp_va)
+        tuning["production"] = prod_tuning
+        served_train_end = p_end
+        served_val_start = p_val_start
+        _stage(
+            f"✓ [5/{n_steps}] Робочі моделі навчено на даних до {p_end.strftime('%Y-%m-%d %H:%M')} UTC "
+            f"({time.perf_counter() - t_stage:.1f}s)"
+        )
+
+    save_models(served_models, models_dir)
+    metadata = {
+        "trained_at_utc": datetime.now(timezone.utc).isoformat(),
+        "snapshot_file": snapshot.name,
+        "snapshot_time_utc": snap_ts.isoformat(),
+        "train_start": train_start.isoformat(),
+        "val_start": val_start.isoformat(),
+        "test_start": test_start.isoformat(),
+        "test_end": test_end.isoformat(),
+        "production_refit": bool(production_refit),
+        "served_val_start": served_val_start.isoformat(),
+        "served_trained_until": served_train_end.isoformat(),
+        "n_features": len(X_train.columns),
+        "feature_names": list(X_train.columns),
+        "neighbor_feature_names": list(NEIGHBOR_FEATURE_COLUMNS),
+        "brier_test": results_overall["LightGBM"]["brier_score"],
+        "roc_auc_test": results_overall["LightGBM"]["roc_auc"],
+        "onset_brier_test": results_inactive["LightGBM"]["brier_score"],
+        "onset_roc_auc_test": results_inactive["LightGBM"]["roc_auc"],
+        "onset_bss_vs_rolling_clim": results_inactive["LightGBM"]["bss_vs_rolling_clim"],
+        "continuation_brier_test": results_continuation.get("ContinuationLightGBM", {}).get("brier_score"),
+        "continuation_roc_auc_test": results_continuation.get("ContinuationLightGBM", {}).get("roc_auc"),
+    }
+    (models_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     if not quiet:
         print("\n" + "=" * 102)
@@ -623,14 +643,108 @@ def run_training(
         print("=" * 102)
         print(f"  - Metrics:      {metrics_path}")
         print(f"  - Metadata:     {models_dir / 'metadata.json'}")
-        print(f"  - Onset Model:  {models_dir / 'lightgbm_calibrated.joblib'}")
-        print(f"  - Cont Model:   {models_dir / 'continuation_lightgbm.joblib'}")
-        print(f"  - Figure 1:     {fig1_path}")
-        print(f"  - Figure 2:     {fig2_path}")
-        print(f"  - Figure 3:     {fig3_path}")
-        print(f"  - Figure 4:     {fig4_path}")
+        print(f"  - Models:       {models_dir} (served, trained until {served_train_end.isoformat()})")
+        for i, fp in enumerate(fig_paths, start=1):
+            print(f"  - Figure {i}:     {fp}")
 
     return metadata
+
+
+def run_backtest(
+    n_windows: int = 10,
+    window_days: int = 28,
+    refresh: bool = False,
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+    volunteer_path: Path = DEFAULT_VOLUNTEER_CSV,
+    reports_dir: Path = PROJECT_ROOT / "reports",
+    progress_callback: Optional[ProgressCallback] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Walk-forward (rolling-origin) backtest over ``n_windows`` consecutive Test windows.
+
+    Window k (k = 0 newest) tests [end - (k+1)W, end - kW), validates on the preceding W,
+    and trains on everything before. Models are refit from scratch for every window.
+    """
+    snapshot, snap_ts, alerts_df, neighbor_df = load_datasets(
+        refresh, snapshots_dir, volunteer_path, progress_callback
+    )
+    neighbor_max_ts = neighbor_df["started_at"].max()
+    _, _, _, data_end = compute_dynamic_splits(snap_ts, neighbor_max_ts=neighbor_max_ts)
+    window = pd.Timedelta(days=window_days)
+    min_train = pd.Timedelta(days=180)
+
+    df_all = build_dataset(alerts_df, neighbor_df, TRAIN_START, data_end, snap_ts)
+
+    windows: List[Dict[str, Any]] = []
+    for k in range(n_windows):
+        test_end = data_end - k * window
+        test_start = test_end - window
+        val_start = test_start - window
+        if val_start - TRAIN_START < min_train:
+            logger.warning("Stopping backtest at window %d: insufficient training history.", k)
+            break
+        t0 = time.perf_counter()
+        tr, va, te = split_time_series(
+            df_all, train_start=TRAIN_START, val_start=val_start, test_start=test_start, test_end=test_end
+        )
+        models, _ = fit_model_suite(*_xy(tr), *_xy(va))
+        roll_cont = rolling_continuation_rate(df_all, models["cont_clim_rate"])
+        ev = evaluate_suite(models, *_xy(te), roll_cont)
+        windows.append(
+            {
+                "test_start": test_start.isoformat(),
+                "test_end": test_end.isoformat(),
+                "new_alert_onset": ev["new_alert_onset"],
+                "alert_continuation_1h": ev["alert_continuation_1h"],
+            }
+        )
+        _stage(
+            f"✓ Вікно {k + 1}/{n_windows}: {test_start.strftime('%Y-%m-%d')} → {test_end.strftime('%Y-%m-%d')} "
+            f"| onset BSS LGBM vs Roll14d = {ev['new_alert_onset']['LightGBM'].get('bss_vs_rolling_clim')} "
+            f"({time.perf_counter() - t0:.1f}s)"
+        )
+
+    def _summarize(subset: str, ref_key: str = "bss_vs_rolling_clim") -> Dict[str, Any]:
+        names = sorted({n for w in windows for n in w[subset]})
+        out: Dict[str, Any] = {}
+        for name in names:
+            vals = [w[subset][name] for w in windows if name in w[subset]]
+            bss = np.array([v.get(ref_key, np.nan) for v in vals], dtype=float)
+            auc = np.array([v["roc_auc"] if isinstance(v["roc_auc"], (int, float)) else np.nan for v in vals])
+            brier = np.array([v["brier_score"] for v in vals], dtype=float)
+            out[name] = {
+                "mean_brier": round(float(np.nanmean(brier)), 5),
+                "mean_bss_vs_rolling": round(float(np.nanmean(bss)), 4),
+                "std_bss_vs_rolling": round(float(np.nanstd(bss)), 4),
+                "windows_beating_rolling": int(np.sum(bss > 0)),
+                "mean_roc_auc": round(float(np.nanmean(auc)), 4),
+                "n_windows": len(vals),
+            }
+        return out
+
+    summary = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "snapshot_file": snapshot.name,
+        "window_days": window_days,
+        "n_windows": len(windows),
+        "summary_new_alert_onset": _summarize("new_alert_onset"),
+        "summary_alert_continuation_1h": _summarize("alert_continuation_1h"),
+        "windows": windows,
+    }
+    out_path = Path(reports_dir) / "backtest.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    if not quiet:
+        cols = ["mean_brier", "mean_bss_vs_rolling", "std_bss_vs_rolling", "windows_beating_rolling", "mean_roc_auc"]
+        print("\n" + "=" * 102)
+        print(f"WALK-FORWARD BACKTEST: {len(windows)} windows x {window_days} days (BSS relative to Rolling 14d)")
+        print("=" * 102)
+        _print_table("\n--- SUBSET A: NEW ALERT ONSET ---", summary["summary_new_alert_onset"], cols)
+        _print_table("\n--- SUBSET B: CONTINUATION AT T+1h ---", summary["summary_alert_continuation_1h"], cols)
+        print(f"\n  - Saved: {out_path}")
+    summary["path"] = str(out_path)
+    return summary
 
 
 def main(argv: Optional[list[str]] = None):
@@ -652,13 +766,23 @@ def main(argv: Optional[list[str]] = None):
         help="Use the latest 28d from the snapshot as Test split (and preceding 28d as Val).",
     )
     parser.add_argument(
+        "--no-production-refit",
+        action="store_true",
+        help="Serve the evaluation models instead of refitting on all available data.",
+    )
+    parser.add_argument(
         "--split-end",
         type=str,
         default=None,
         help="Custom UTC end boundary for Test split (e.g. '2026-10-12 14:00:00').",
     )
     args = parser.parse_args(argv)
-    run_training(refresh=args.refresh, latest=args.latest, split_end=args.split_end)
+    run_training(
+        refresh=args.refresh,
+        latest=args.latest,
+        split_end=args.split_end,
+        production_refit=not args.no_production_refit,
+    )
 
 
 if __name__ == "__main__":

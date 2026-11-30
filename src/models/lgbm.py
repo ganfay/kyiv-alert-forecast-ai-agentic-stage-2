@@ -24,6 +24,61 @@ NON_TREE_CONT_COLS = {
 }
 
 
+CALIB_SLOPE_GRID = (0.5, 0.6, 0.75, 0.9, 1.0, 1.1, 1.25)
+CALIB_SHRINK_GRID = (0.5, 0.65, 0.75, 0.85, 0.95, 1.0)
+OOF_BLOCK_HOURS = 672  # 28 days
+OOF_N_BLOCKS = 3
+
+
+def _make_lgbm(params: Dict[str, Any], random_state: int) -> lgb.LGBMClassifier:
+    return lgb.LGBMClassifier(
+        **params,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=random_state,
+        verbose=-1,
+        n_jobs=-1,
+    )
+
+
+def temporal_oof_raw(
+    X: pd.DataFrame,
+    y: pd.Series,
+    feature_names: List[str],
+    params: Dict[str, Any],
+    random_state: int = 42,
+    n_blocks: int = OOF_N_BLOCKS,
+    block_hours: int = OOF_BLOCK_HOURS,
+    min_train_rows: int = 200,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Expanding-window out-of-time raw predictions for the last ``n_blocks`` time blocks.
+
+    For block k, a model is trained strictly on rows before the block and predicts the block,
+    so calibrators fitted on these predictions see genuinely out-of-sample raw scores of a
+    model trained on (almost) the same data as the final refit model.
+    Returns (oof_probs, mask) where mask marks rows that received a prediction.
+    """
+    oof = np.full(len(X), np.nan, dtype=float)
+    if len(X) == 0 or not isinstance(X.index, pd.DatetimeIndex):
+        return oof, ~np.isnan(oof)
+
+    idx = X.index
+    y_arr = np.asarray(y, dtype=int)
+    end = idx.max() + pd.Timedelta(hours=1)
+    block = pd.Timedelta(hours=block_hours)
+    for k in range(n_blocks, 0, -1):
+        b_start = end - k * block
+        b_end = b_start + block
+        tr = np.asarray(idx < b_start)
+        te = np.asarray((idx >= b_start) & (idx < b_end))
+        if int(tr.sum()) < min_train_rows or int(te.sum()) == 0 or len(np.unique(y_arr[tr])) < 2:
+            continue
+        clf = _make_lgbm(params, random_state)
+        clf.fit(X.loc[tr, feature_names], y_arr[tr])
+        oof[te] = clf.predict_proba(X.loc[te, feature_names])[:, 1]
+    return oof, ~np.isnan(oof)
+
+
 def _logit(probs: np.ndarray) -> np.ndarray:
     p = np.clip(np.asarray(probs, dtype=float), 1e-4, 1.0 - 1e-4)
     return np.log(p / (1.0 - p))
@@ -98,16 +153,34 @@ class RegimeAwareCalibrator:
         y_val: np.ndarray,
     ) -> Tuple[float, float, float]:
         self.fit_expectation(raw_train_probs, train_prior_14d)
+        return self._grid_search(raw_val_probs, val_prior_14d, y_val)
+
+    def fit_oof(
+        self,
+        raw_oof_probs: np.ndarray,
+        prior_14d: np.ndarray,
+        y: np.ndarray,
+    ) -> Tuple[float, float, float]:
+        """Fit expectation and tune slope/shrinkage on out-of-time raw predictions."""
+        self.fit_expectation(raw_oof_probs, prior_14d)
+        return self._grid_search(raw_oof_probs, prior_14d, y)
+
+    def _grid_search(
+        self,
+        raw_probs: np.ndarray,
+        prior_14d: np.ndarray,
+        y: np.ndarray,
+    ) -> Tuple[float, float, float]:
         best_brier = float("inf")
         best_slope = self.slope
         best_shrink = self.shrinkage
 
-        for slope in (0.75, 0.9, 1.0):
-            for shrink in (0.75, 0.85, 0.95):
+        for slope in CALIB_SLOPE_GRID:
+            for shrink in CALIB_SHRINK_GRID:
                 self.slope = slope
                 self.shrinkage = shrink
-                preds = self.predict(raw_val_probs, val_prior_14d)
-                score = float(brier_score_loss(y_val, preds))
+                preds = self.predict(raw_probs, prior_14d)
+                score = float(brier_score_loss(y, preds))
                 if score < best_brier:
                     best_brier = score
                     best_slope = slope
@@ -131,6 +204,7 @@ class CalibratedLightGBM:
         use_calibration: bool = True,
         refit_on_val: bool = True,
         random_state: int = 42,
+        exclude_cols: Optional[List[str]] = None,
     ):
         self.params = params or {
             "n_estimators": 80,
@@ -142,6 +216,7 @@ class CalibratedLightGBM:
         self.use_calibration = use_calibration
         self.refit_on_val = refit_on_val
         self.random_state = random_state
+        self.exclude_cols = list(exclude_cols or [])
 
         self.model_: Optional[lgb.LGBMClassifier] = None
         self.calibrator_: Optional[Any] = None
@@ -169,7 +244,8 @@ class CalibratedLightGBM:
         X_tr0, y_tr0 = self._filter_inactive(X_train, y_train)
         X_va0, y_va0 = self._filter_inactive(X_val, y_val)
 
-        tree_cols = [c for c in X_train.columns if c not in NON_TREE_ONSET_COLS]
+        excluded = NON_TREE_ONSET_COLS | set(getattr(self, "exclude_cols", []))
+        tree_cols = [c for c in X_train.columns if c not in excluded]
         self.feature_names_ = tree_cols if tree_cols else list(X_train.columns)
 
         if param_candidates is None:
@@ -191,14 +267,7 @@ class CalibratedLightGBM:
         logger.info("Tuning pure-onset LightGBM across %d candidate configurations...", len(param_candidates))
 
         for p in param_candidates:
-            clf = lgb.LGBMClassifier(
-                **p,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                random_state=self.random_state,
-                verbose=-1,
-                n_jobs=-1,
-            )
+            clf = _make_lgbm(p, self.random_state)
             clf.fit(X_tr0[self.feature_names_], y_tr0)
             raw_val = clf.predict_proba(X_va0[self.feature_names_])[:, 1]
             raw_val_brier = float(brier_score_loss(y_va0, raw_val))
@@ -251,24 +320,12 @@ class CalibratedLightGBM:
         if self.refit_on_val and len(X_va0) > 0 and not X_train.index.equals(X_val.index):
             X_full0 = pd.concat([X_tr0, X_va0])
             y_full0 = pd.concat([y_tr0, y_va0])
-            refit_clf = lgb.LGBMClassifier(
-                **best_params,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                random_state=self.random_state,
-                verbose=-1,
-                n_jobs=-1,
-            )
+            refit_clf = _make_lgbm(best_params, self.random_state)
             refit_clf.fit(X_full0[self.feature_names_], y_full0)
             self.model_ = refit_clf
             did_refit = True
 
-            if isinstance(self.calibrator_, RegimeAwareCalibrator) and "kyiv_onset_rate_14d" in X_full0.columns:
-                raw_full = self.model_.predict_proba(X_full0[self.feature_names_])[:, 1]
-                self.calibrator_.fit_expectation(
-                    raw_full,
-                    X_full0["kyiv_onset_rate_14d"].to_numpy(),
-                )
+            self.calibrator_ = self._recalibrate_after_refit(X_full0, y_full0, best_params)
 
         return {
             "best_params": self.params,
@@ -282,6 +339,34 @@ class CalibratedLightGBM:
             ),
             "refit_on_val": did_refit,
         }
+
+    def _recalibrate_after_refit(
+        self,
+        X_full: pd.DataFrame,
+        y_full: pd.Series,
+        params: Dict[str, Any],
+    ) -> Optional[Any]:
+        """Refit the selected calibrator on out-of-time raw scores matching the refit model.
+
+        The Val-tuned calibrator maps raw scores of a Train-only model; after the Train + Val
+        refit, raw scores shift, so the mapping is re-estimated on expanding-window OOF
+        predictions (never on in-sample scores of the final model).
+        """
+        cal = self.calibrator_
+        if cal is None:
+            return None
+        oof, mask = temporal_oof_raw(X_full, y_full, self.feature_names_, params, self.random_state)
+        y_oof = y_full.to_numpy()[mask]
+        if int(mask.sum()) < 20 or len(np.unique(y_oof)) < 2:
+            logger.warning("Too few OOF rows to recalibrate after refit; keeping Val-tuned calibrator.")
+            return cal
+        if isinstance(cal, RegimeAwareCalibrator) and "kyiv_onset_rate_14d" in X_full.columns:
+            new_cal = RegimeAwareCalibrator(slope=cal.slope, shrinkage=cal.shrinkage)
+            new_cal.fit_oof(oof[mask], X_full["kyiv_onset_rate_14d"].to_numpy()[mask], y_oof)
+            return new_cal
+        if isinstance(cal, PlattCalibrator):
+            return PlattCalibrator(C=cal.C).fit(oof[mask], y_oof)
+        return cal
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         if self.model_ is None:
@@ -346,6 +431,7 @@ class AlertContinuationModel:
         use_calibration: bool = True,
         refit_on_val: bool = True,
         random_state: int = 42,
+        exclude_cols: Optional[List[str]] = None,
     ):
         self.params = params or {
             "n_estimators": 80,
@@ -357,6 +443,7 @@ class AlertContinuationModel:
         self.use_calibration = use_calibration
         self.refit_on_val = refit_on_val
         self.random_state = random_state
+        self.exclude_cols = list(exclude_cols or [])
 
         self.model_: Optional[lgb.LGBMClassifier] = None
         self.calibrator_: Optional[PlattCalibrator] = None
@@ -381,7 +468,8 @@ class AlertContinuationModel:
         X_tr1, y_tr1 = self._filter_active(X_train, y_train_cont)
         X_va1, y_va1 = self._filter_active(X_val, y_val_cont)
 
-        cont_cols = [c for c in X_train.columns if c not in NON_TREE_CONT_COLS]
+        excluded = NON_TREE_CONT_COLS | set(getattr(self, "exclude_cols", []))
+        cont_cols = [c for c in X_train.columns if c not in excluded]
         self.feature_names_ = cont_cols if cont_cols else list(X_train.columns)
 
         if param_candidates is None:
@@ -399,14 +487,7 @@ class AlertContinuationModel:
         best_cal: Optional[PlattCalibrator] = None
 
         for p in param_candidates:
-            clf = lgb.LGBMClassifier(
-                **p,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                random_state=self.random_state,
-                verbose=-1,
-                n_jobs=-1,
-            )
+            clf = _make_lgbm(p, self.random_state)
             clf.fit(X_tr1[self.feature_names_], y_tr1)
             raw_val = clf.predict_proba(X_va1[self.feature_names_])[:, 1]
             raw_brier = float(brier_score_loss(y_va1, raw_val))
@@ -435,17 +516,21 @@ class AlertContinuationModel:
         if self.refit_on_val and len(X_va1) > 0 and not X_train.index.equals(X_val.index):
             X_full1 = pd.concat([X_tr1, X_va1])
             y_full1 = pd.concat([y_tr1, y_va1])
-            refit_clf = lgb.LGBMClassifier(
-                **best_params,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                random_state=self.random_state,
-                verbose=-1,
-                n_jobs=-1,
-            )
+            refit_clf = _make_lgbm(best_params, self.random_state)
             refit_clf.fit(X_full1[self.feature_names_], y_full1)
             self.model_ = refit_clf
             did_refit = True
+
+            if self.calibrator_ is not None:
+                oof, mask = temporal_oof_raw(
+                    X_full1, y_full1, self.feature_names_, best_params, self.random_state,
+                    min_train_rows=50,
+                )
+                y_oof = y_full1.to_numpy()[mask]
+                if int(mask.sum()) >= 20 and len(np.unique(y_oof)) > 1:
+                    self.calibrator_ = PlattCalibrator(C=self.calibrator_.C).fit(oof[mask], y_oof)
+                else:
+                    logger.warning("Too few OOF rows to recalibrate continuation model; keeping Val calibrator.")
 
         return {
             "best_params": self.params,

@@ -40,7 +40,7 @@ flowchart TD
 1. **Kyiv Digital («Київ Цифровий»)** — **Primary Ground Truth**:
    - Official municipal emergency notification service for Kyiv City.
    - Parsed from public records (`https://kyiv.digital/storage/air-alert/stats.html`), providing complete alert start and all-clear timestamps from 25 February 2022 to the current day.
-   - Every fetch archives an immutable raw HTML snapshot with UTC timestamp (`data/snapshots/stats_YYYYMMDDTHHMMSSZ.html`) for full provenance and auditability.
+   - Every fetch archives an immutable raw HTML snapshot with UTC timestamp (`data/snapshots/stats_YYYYMMDDTHHMMSSZ.html`) for provenance; the newest 24 are kept by default (`KYIV_FORECAST_KEEP_SNAPSHOTS=0` keeps the full archive).
 2. **Volunteer Siren Dataset (`eTryvoga`)** — **Auxiliary Spatial Proxy**:
    - Used exclusively to capture spatial alert propagation from adjacent regions: **Kyiv Oblast, Chernihiv, Sumy, Poltava, Cherkasy, and Zhytomyr**.
    - **Handling of `naive=True`**: Approximately 5% of volunteer rows have missing all-clears filled with an artificial `+30 min` duration. All ML features use **strictly `started_at`** (elapsed hours, regional starts, East corridor decay, distinct wave breadth), while live CLI active-neighbor indicators mask `finished_at` to `NaT` whenever `naive=True`.
@@ -68,45 +68,54 @@ Time-series forecasting in defense applications is notoriously prone to subtle l
 
 ---
 
-## 📊 Final Evaluation Results (Test Window: Last 28 Days)
+## 📊 Evaluation Results
 
-Evaluated strictly on the held-out test split (**2026-09-14 14:00 to 2026-10-12 14:00 UTC**, 672 hours).
+> **How to read these numbers.** When an alert is already sounding at $T$, every model outputs ≈1.0 and is trivially right, so "overall" metrics over all hours look impressive (ROC-AUC ≈ 0.85) while saying little. The genuine forecasting tasks are **Subset A** (will a *new* alert start in $[T, T+1\text{h})$?) and **Subset B** (will the current alert still be active at $T+1\text{h}$?). The honest reference for both is the causal **Rolling 14d** base rate.
 
-### Table 1: Overall Test Metrics `[T, T+1h)` (All 672 Hours)
-| Model | Brier Score $\downarrow$ | BSS vs Climatology $\uparrow$ | BSS vs Rolling 14d $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ |
+### Walk-forward backtest (primary result)
+
+`./kyiv-forecast backtest -n 12` refits every model from scratch for 12 consecutive 28-day test windows (**2025-12-28 → 2026-11-29**, ~11 months), validating on the preceding 28 days and training on everything before. BSS is relative to Rolling 14d (`reports/backtest.json`).
+
+**Subset A — new alert onset** (`kyiv_is_active_at_T == 0`):
+
+| Model | Mean Brier ↓ | Mean BSS vs Rolling 14d ↑ | Std BSS | Windows beating Rolling 14d | Mean ROC-AUC ↑ |
+|---|---|---|---|---|---|
+| Climatology (hour-of-day) | 0.12144 | −0.0956 | 0.069 | 0 / 12 | 0.528 |
+| Persistence | 0.12738 | −0.0893 | 0.136 | 5 / 12 | 0.500 |
+| **Rolling Climatology (14d)** | 0.10850 | 0.0000 (ref) | — | — | 0.499 |
+| Logistic Regression (Pure-Onset + Regime) | **0.10628** | **+0.0130** | 0.020 | 9 / 12 | 0.595 |
+| Calibrated LightGBM (Pure-Onset + Regime) | 0.10816 | +0.0058 | 0.024 | 9 / 12 | **0.601** |
+| Calibrated LightGBM, Kyiv-only features | 0.10690 | +0.0132 | 0.035 | 10 / 12 | 0.601 |
+
+**Subset B — alert continuation at $T+1\text{h}$** (`kyiv_is_active_at_T == 1`):
+
+| Model | Mean Brier ↓ | Mean BSS vs Rolling 14d ↑ | Std BSS | Windows beating Rolling 14d | Mean ROC-AUC ↑ |
+|---|---|---|---|---|---|
+| Continuation Climatology | 0.24536 | +0.0032 | 0.094 | 7 / 12 | 0.500 |
+| Continuation Rolling (14d) | 0.24853 | 0.0000 (ref) | — | — | 0.446 |
+| Continuation Logistic | 0.17970 | +0.2753 | 0.188 | 11 / 12 | **0.794** |
+| **Continuation LightGBM** | **0.17540** | **+0.2925** | 0.229 | **12 / 12** | 0.783 |
+| Continuation LightGBM, Kyiv-only features | 0.22284 | +0.1008 | 0.116 | 9 / 12 | 0.666 |
+
+> **Key findings.**
+> 1. **Onset is barely predictable from siren logs alone.** All ML models sit within ~1% BSS of the causal 14-day base rate (ROC-AUC ≈ 0.60). A single favourable 28-day window can show +6% (as an earlier version of this README did); across 12 windows the edge is small and noisy.
+> 2. **Continuation is where the models earn their keep:** LightGBM improves Brier by ~29% over Rolling 14d and wins in every window.
+> 3. **Neighbor-oblast features matter for continuation, not for onset.** Removing them costs ~19 BSS points on Subset B but nothing on Subset A, which is why the live service can safely fall back to Kyiv-only onset models when the volunteer dataset lags.
+
+### Fixed benchmark window (2026-09-14 14:00 → 2026-10-12 14:00 UTC, 672 hours)
+
+Produced by `./kyiv-forecast train` (`reports/metrics_test.json`, figures below). Shown for continuity; prefer the backtest above.
+
+| Model | Overall Brier ↓ | Onset Brier ↓ | Onset BSS vs Rolling 14d ↑ | Onset ROC-AUC ↑ | Continuation Brier ↓ | Continuation BSS vs Rolling 14d ↑ |
 |---|---|---|---|---|---|---|
-| **Climatology Baseline** | 0.47920 | 0.0000 (ref) | -1.9534 | 0.4828 | 0.5949 | 1.3658 |
-| **Rolling Climatology (14d)** | 0.16225 | +0.6614 (+66.1%) | 0.0000 (ref) | 0.7934 | 0.8889 | 0.4522 |
-| **Persistence Baseline** | 0.23390 | +0.5119 (+51.2%) | -0.4416 | 0.7859 | 0.8337 | 0.7707 |
-| **Logistic Regression (Pure-Onset + Regime)** | 0.15458 | +0.6774 (+67.7%) | +0.0473 (+4.7%) | 0.8374 | 0.9123 | 0.4365 |
-| **Calibrated LightGBM (Pure-Onset + Regime)** | **0.15258** | **+0.6816 (+68.2%)** | **+0.0596 (+6.0%)** | **0.8462** | **0.9174** | **0.4342** |
+| Climatology | 0.47920 | 0.32099 | −0.2865 | 0.480 | 0.25339 | +0.0307 |
+| Rolling Climatology (14d) | 0.16225 | 0.24950 | 0.0000 | 0.517 | 0.26141 | 0.0000 |
+| Persistence | 0.23390 | 0.35968 | −0.4416 | 0.500 | — | — |
+| Logistic Regression | **0.15486** | **0.23814** | **+0.0455** | 0.619 | 0.25600 | +0.0207 |
+| Calibrated LightGBM | 0.15933 | 0.24501 | +0.0180 | **0.640** | **0.23244** | **+0.1108** |
+| Calibrated LightGBM, Kyiv-only | 0.15666 | 0.24091 | +0.0345 | 0.638 | 0.24449 | +0.0647 |
 
----
-
-### Table 2: Subset A — Predicting NEW Alert Onsets (`kyiv_is_active_at_T == 0`, $N = 437$ hours)
-When no alert is currently sounding in Kyiv at forecast moment $T$ (the pure non-tautological ML task):
-
-| Model | Brier Score $\downarrow$ | BSS vs Climatology $\uparrow$ | BSS vs Rolling 14d $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ | Base Rate |
-|---|---|---|---|---|---|---|---|
-| **Climatology Baseline** | 0.32099 | 0.0000 | -0.2865 | 0.4801 | 0.3880 | 0.9443 | 40.3% |
-| **Rolling Climatology (14d)** | 0.24950 | +0.2227 (+22.3%) | 0.0000 | 0.5174 | 0.4037 | 0.6953 | 40.3% |
-| **Persistence Baseline** | 0.35968 | -0.1205 (-12.1%) | -0.4416 | 0.5000 | 0.4027 | 1.1851 | 40.3% |
-| **Logistic Regression (Pure-Onset + Regime)** | 0.23771 | +0.2595 (+26.0%) | +0.0473 (+4.7%) | 0.6202 | 0.5121 | 0.6712 | 40.3% |
-| **Calibrated LightGBM (Pure-Onset + Regime)** | **0.23464** | **+0.2690 (+26.9%)** | **+0.0596 (+6.0%)** | **0.6409** | **0.5402** | **0.6677** | 40.3% |
-
-> **Key Finding**: By separating `kyiv_is_active_at_T == 1` out of ML training/calibration, applying stateless regime-aware log-odds calibration (`RegimeAwareCalibrator`), and refitting on `Train + Val`, **LightGBM beats every baseline — including causal 14-day Rolling Climatology (+6.0% BSS) and Logistic Regression — across all discrimination and calibration metrics**.
-
----
-
-### Table 3: Subset B — Alert Continuation at $T+1\text{h}$ (`kyiv_is_active_at_T == 1`, $N = 235$ hours)
-Because any active alert at $T$ deterministically intersects $[T, T+1\text{h})$, Subset B evaluates the genuinely non-trivial operational task: **$Y^{\text{cont}}_T = \mathbb{I}[\text{alert still active at } T + 1\text{h}]$** (empirical rate `53.2%`):
-
-| Model | Brier Score $\downarrow$ | BSS vs Cont. Clim $\uparrow$ | ROC-AUC $\uparrow$ | PR-AUC $\uparrow$ | Log Loss $\downarrow$ | Empirical Rate |
-|---|---|---|---|---|---|---|
-| **Continuation Climatology** | 0.25339 | 0.0000 | 0.5000 | 0.5319 | 0.6999 | 53.2% |
-| **Continuation Rolling (14d)** | 0.26141 | -0.0316 | 0.4297 | 0.4775 | 0.7164 | 53.2% |
-| **Continuation Logistic** | 0.25600 | -0.0103 | 0.6367 | 0.6668 | 0.7090 | 53.2% |
-| **Continuation LightGBM** | **0.23565** | **+0.0700 (+7.0%)** | **0.6524** | **0.6768** | **0.6632** | 53.2% |
+Calibration is fitted on expanding-window **out-of-time** predictions (3 × 28-day blocks) after the final Train + Val refit, so the calibrator always matches the served model and never sees its in-sample scores.
 
 ---
 
@@ -159,7 +168,7 @@ pytest -v
 
 Expected output:
 ```text
-============================== 42 passed in 3.97s ==============================
+============================== 55 passed in ~8s ==============================
 ```
 
 ### 3. Sync Data & Train Models
@@ -174,9 +183,12 @@ Raw datasets (`data/`) and trained weights (`reports/models/`) are excluded from
 ./kyiv-forecast reset
 ./kyiv-forecast sync
 ./kyiv-forecast train
+
+# Walk-forward backtest over 12 consecutive 28-day windows (~1-2 min)
+./kyiv-forecast backtest -n 12
 ```
 
-You can also pass `--latest` to evaluate on the newest 28 days available in the snapshot, or run `python src/train_and_evaluate.py` directly.
+`train` first evaluates on the Test split (fixed benchmark window, or the newest 28 days with `--latest`), writes `reports/metrics_test.json` and figures, and then **refits the served models on all available data** (Val = the most recent 28 days, followed by a Train + Val refit). Live forecasts therefore never lag the data by the length of the evaluation split; pass `--no-production-refit` to serve the evaluation models instead. Re-run `train` periodically (e.g. daily) to keep the served models current.
 
 ### 4. CLI Usage (`./kyiv-forecast`)
 
@@ -237,12 +249,22 @@ JSON output for bots / APIs (also compatible with `python src/predict.py --json`
 
 ---
 
+### Live data freshness & Kyiv-only fallback
+
+The volunteer neighbor dataset is published with a delay (typically ~12–16 h behind Kyiv Digital). The service measures that delay from the dataset's latest event across **all** regions and, when it exceeds `KYIV_FORECAST_NEIGHBOR_MAX_LAG_H` (default 1 h), switches to the Kyiv-only twins of the onset and continuation models, so stale "no neighbor activity" never masquerades as a quiet sky. The CLI shows the delay in the freshness line, and JSON exposes `model_variant` and `data_freshness.neighbor_data_lag_hours`.
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `KYIV_FORECAST_TZ` | `Europe/Kyiv` | Default display/input timezone |
+| `KYIV_FORECAST_NEIGHBOR_MAX_LAG_H` | `1.0` | Max neighbor-data delay before falling back to Kyiv-only models |
+| `KYIV_FORECAST_KEEP_SNAPSHOTS` | `24` | Number of newest Kyiv Digital snapshots kept (~1 MB each); `0` keeps all |
+
 ## ⚠️ Limitations & Future Work
 
 1. **Non-Stationarity & Regime Shifts**:
    - The intensity and tactics of aerial attacks (e.g. drone attack waves vs missile strikes) fluctuate across different war phases. Models trained on earlier years need periodic rolling retraining or recency weighting.
 2. **Volunteer Regional Data Lag**:
-   - While Kyiv Digital updates within seconds, volunteer regional datasets can occasionally suffer scraping latency or unannounced upstream channel formatting changes.
+   - While Kyiv Digital updates within seconds, the volunteer dataset lags by hours. The Kyiv-only fallback keeps onset forecasts honest, but live continuation forecasts lose most of their neighbor-driven skill (Subset B BSS ≈ +10% instead of ≈ +29%). A real-time neighbor source would close this gap.
 3. **Unobserved Tactical Variables**:
    - The model observes only civilian siren logs. It does not observe strategic bomber takeoffs (Tu-95MS/Olenya), radar contacts, or sea-based cruise missile carrier sorties, which could provide additional early warning signals.
 4. **Multiple Forecast Horizons**:

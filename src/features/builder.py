@@ -64,6 +64,22 @@ FEATURE_COLUMNS = [
     "kyiv_onset_rate_14d",
 ]
 
+# Features derived from the volunteer neighbor dataset. When that dataset lags behind T,
+# these features are unreliable and the service falls back to Kyiv-only models.
+NEIGHBOR_FEATURE_COLUMNS = [
+    "neighbor_starts_last_1h",
+    "neighbor_starts_last_3h",
+    "neighbor_starts_last_6h",
+    "kyiv_oblast_starts_last_1h",
+    "kyiv_oblast_starts_last_3h",
+    "neighbor_hours_since_last_start",
+    "east_corridor_decay_12h",
+    "kyiv_oblast_hours_since_last_start",
+    "east_corridor_hours_since_last_start",
+    "west_south_starts_last_3h",
+    "neighbor_distinct_regions_3h",
+]
+
 
 def _exp_decay_weights(window_hours: int, halflife_hours: float) -> np.ndarray:
     """Normalized exponential decay weights for hourly lags k = 1..window_hours."""

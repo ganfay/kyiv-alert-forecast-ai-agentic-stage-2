@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import logging
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -21,6 +22,15 @@ VOLUNTEER_CSV_URL = (
     "main/datasets/volunteer_data_uk.csv"
 )
 SNAPSHOT_TS_REGEX = re.compile(r"^stats_(\d{8})[T_](\d{6})Z\.html$")
+DEFAULT_KEEP_SNAPSHOTS = 24
+
+
+def _keep_snapshots_setting() -> int:
+    raw = os.environ.get("KYIV_FORECAST_KEEP_SNAPSHOTS", "").strip()
+    try:
+        return max(0, int(raw)) if raw else DEFAULT_KEEP_SNAPSHOTS
+    except ValueError:
+        return DEFAULT_KEEP_SNAPSHOTS
 
 
 def parse_snapshot_timestamp(snapshot_path: Path) -> datetime:
@@ -45,6 +55,32 @@ def get_latest_snapshot(snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR) -> Optional
         key=lambda p: (parse_snapshot_timestamp(p), p.name),
     )
     return snapshots[-1] if snapshots else None
+
+
+def prune_snapshots(snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR, keep: Optional[int] = None) -> int:
+    """Delete all but the ``keep`` newest snapshots (each ~1 MB). ``keep=0`` disables pruning.
+
+    Every snapshot contains the full alert history, so older ones are redundant for modeling;
+    set KYIV_FORECAST_KEEP_SNAPSHOTS=0 to retain the full provenance archive.
+    """
+    keep = _keep_snapshots_setting() if keep is None else keep
+    snapshots_dir = Path(snapshots_dir)
+    if keep <= 0 or not snapshots_dir.exists():
+        return 0
+    snapshots = sorted(
+        snapshots_dir.glob("stats_*.html"),
+        key=lambda p: (parse_snapshot_timestamp(p), p.name),
+    )
+    removed = 0
+    for old in snapshots[:-keep]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError as exc:
+            logger.warning("Could not remove old snapshot %s: %s", old, exc)
+    if removed:
+        logger.info("Pruned %d old Kyiv Digital snapshots (keeping %d).", removed, keep)
+    return removed
 
 
 def _download_payload(
@@ -164,6 +200,7 @@ def fetch_kyiv_digital_snapshot(
     temp_path.replace(snapshot_path)
 
     logger.info("Saved fresh Kyiv Digital snapshot to %s", snapshot_path)
+    prune_snapshots(snapshots_dir)
     return snapshot_path
 
 

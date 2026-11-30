@@ -22,7 +22,7 @@ from src.service import (
     SystemStatus,
     resolve_timezone,
 )
-from src.train_and_evaluate import run_training
+from src.train_and_evaluate import run_backtest, run_training
 
 
 class _Palette:
@@ -120,8 +120,14 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
     else:
         lines.append(f"  Вікно (Київ):   {pal.cyan(win_kyiv)}")
         lines.append(f"  Момент T (UTC): {res.moment_t_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    lag_h = res.freshness.neighbor_data_lag_hours
+    lag_str = (
+        "сусіди: актуальні"
+        if lag_h is not None and lag_h <= 1.0
+        else f"сусіди: відстають на {_format_duration_uk(lag_h * 60.0)}" if lag_h is not None else "сусіди: невідомо"
+    )
     lines.append(
-        f"  Свіжість даних: знімок Київ Цифровий ({_format_age_uk(res.freshness.snapshot_age_minutes)})"
+        f"  Свіжість даних: знімок Київ Цифровий ({_format_age_uk(res.freshness.snapshot_age_minutes)}) · {lag_str}"
     )
 
     if res.kyiv_status.is_active:
@@ -167,7 +173,9 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
                 f"(шанс відбою за 1 год: {clear_pct})"
             )
     else:
-        lines.append(f"    ├─ Калібрована (LightGBM + Regime): {res.prob_calibrated * 100:5.1f}%")
+        variant = "LightGBM + Regime" if res.model_variant == "full" else "Kyiv-only LGBM"
+        cal_label = f"Калібрована ({variant}):".ljust(33)
+        lines.append(f"    ├─ {cal_label}{res.prob_calibrated * 100:5.1f}%")
         lines.append(f"    ├─ Сира оцінка (Raw LightGBM):      {res.prob_raw * 100:5.1f}%")
         lines.append(f"    ├─ Кліматологія 14д (Rolling):      {res.prob_rolling_climatology * 100:5.1f}%")
         lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
@@ -260,6 +268,11 @@ def render_status(st: SystemStatus, pal: _Palette) -> str:
                 f"AUC={st.metadata.get('roc_auc_test')}  |  "
                 f"Onset Brier={st.metadata.get('onset_brier_test')}, AUC={st.metadata.get('onset_roc_auc_test')}"
             )
+            if st.metadata.get("served_trained_until"):
+                lines.append(
+                    f"     Робочі моделі:      навчені на даних до {st.metadata['served_trained_until'][:16]} UTC"
+                    f"{'' if st.metadata.get('production_refit') else ' (без production refit)'}"
+                )
             if st.metadata.get("continuation_roc_auc_test") is not None:
                 lines.append(
                     f"     Continuation (T+1h): Brier={st.metadata.get('continuation_brier_test')}, "
@@ -413,7 +426,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ./kyiv-forecast status                   Стан локального кешу та моделей\n"
             "  ./kyiv-forecast sync -f                  Примусово оновити обидва датасети\n"
             "  ./kyiv-forecast history -n 10            Останні 10 тривог у Києві та сусідах\n"
-            "  ./kyiv-forecast train [--latest]         Навчання моделей і генерація звітів\n"
+            "  ./kyiv-forecast train [--latest]         Оцінка на Test + перенавчання робочих моделей на всіх даних\n"
+            "  ./kyiv-forecast backtest -n 10           Walk-forward бектест на 10 вікнах по 28 діб\n"
             "  ./kyiv-forecast reset                    Очистити кеш даних і моделі (старт з нуля)"
         ),
     )
@@ -516,11 +530,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Використати найсвіжіші 28 діб до знімка як Test спліт.",
     )
     p_train.add_argument(
+        "--no-production-refit",
+        action="store_true",
+        help="Не перенавчати робочі моделі на всіх даних (використати моделі з оцінки).",
+    )
+    p_train.add_argument(
         "--split-end",
         type=str,
         default=None,
         help="Власна UTC-межа кінця Test спліту (наприклад '2026-10-12 14:00:00').",
     )
+
+    # backtest
+    p_bt = subparsers.add_parser(
+        "backtest",
+        parents=[common_sub],
+        help="Walk-forward бектест: перенавчання й оцінка на кількох послідовних вікнах.",
+    )
+    p_bt.add_argument("-n", "--windows", type=int, default=10, help="Кількість тестових вікон (за замовчуванням 10).")
+    p_bt.add_argument("--window-days", type=int, default=28, help="Довжина вікна в добах (за замовчуванням 28).")
+    p_bt.add_argument("-r", "--refresh", action="store_true", help="Оновити обидва датасети перед бектестом.")
+    p_bt.add_argument("--json", action="store_true", help="Вивести підсумок у форматі JSON.")
 
     # reset
     p_reset = subparsers.add_parser(
@@ -534,7 +564,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _normalize_argv(argv: List[str]) -> List[str]:
-    known_cmds = {"predict", "status", "sync", "history", "train", "reset"}
+    known_cmds = {"predict", "status", "sync", "history", "train", "backtest", "reset"}
     value_flags = {
         "-t",
         "--timestamp",
@@ -544,6 +574,8 @@ def _normalize_argv(argv: List[str]) -> List[str]:
         "--split-end",
         "-n",
         "--limit",
+        "--windows",
+        "--window-days",
     }
     if not argv:
         return ["predict"]
@@ -674,7 +706,23 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
                 volunteer_path=svc.volunteer_path,
                 reports_dir=svc.models_dir.parent,
                 progress_callback=_make_stderr_progress(pal),
+                production_refit=not args.no_production_refit,
             )
+            return 0
+
+        if cmd == "backtest":
+            summary = run_backtest(
+                n_windows=args.windows,
+                window_days=args.window_days,
+                refresh=args.refresh,
+                snapshots_dir=svc.snapshots_dir,
+                volunteer_path=svc.volunteer_path,
+                reports_dir=svc.models_dir.parent,
+                progress_callback=_make_stderr_progress(pal),
+                quiet=args.json,
+            )
+            if args.json:
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
             return 0
 
         if cmd == "reset":

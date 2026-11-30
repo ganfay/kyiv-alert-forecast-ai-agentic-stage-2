@@ -7,6 +7,7 @@ import re
 from typing import List, Optional, Union
 import zoneinfo
 from bs4 import BeautifulSoup
+import numpy as np
 import pandas as pd
 
 from src.data.fetcher import parse_snapshot_timestamp
@@ -234,6 +235,53 @@ def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
     return df
 
 
+_TRUE_STRINGS = {"true", "1", "yes", "t", "y"}
+_FALSE_STRINGS = {"false", "0", "no", "f", "n"}
+
+
+def _coerce_bool_series(series: pd.Series, default: bool = True) -> pd.Series:
+    """Map bools / 0-1 / 'True'-'false' strings to bool; unknown or missing values -> default."""
+    def _one(v) -> bool:
+        if isinstance(v, (bool, np.bool_)):
+            return bool(v)
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return default
+        if isinstance(v, (int, np.integer, float)):
+            return bool(v)
+        txt = str(v).strip().lower()
+        if txt in _TRUE_STRINGS:
+            return True
+        if txt in _FALSE_STRINGS:
+            return False
+        return default
+
+    return series.map(_one).astype(bool)
+
+
+def volunteer_dataset_cutoff(csv_source: Union[str, Path, pd.DataFrame]) -> Optional[pd.Timestamp]:
+    """Latest event timestamp across ALL regions of the volunteer dataset.
+
+    Frontline oblasts produce events almost continuously, so this approximates the moment
+    up to which the dataset is complete (its publication cutoff), unlike the latest
+    neighbor-only start, which is also small during genuinely quiet periods.
+    """
+    if isinstance(csv_source, pd.DataFrame):
+        df = csv_source
+    else:
+        df = pd.read_csv(csv_source, usecols=lambda c: c in {"started_at", "finished_at", "naive"})
+    if df.empty or "started_at" not in df.columns:
+        return None
+    latest = pd.to_datetime(df["started_at"], utc=True, errors="coerce").max()
+    if "finished_at" in df.columns:
+        fin = pd.to_datetime(df["finished_at"], utc=True, errors="coerce")
+        if "naive" in df.columns:
+            fin = fin.where(~_coerce_bool_series(df["naive"], default=True))
+        fin_max = fin.max()
+        if not pd.isna(fin_max) and (pd.isna(latest) or fin_max > latest):
+            latest = fin_max
+    return None if pd.isna(latest) else pd.Timestamp(latest)
+
+
 def parse_volunteer_neighbor_starts(
     csv_source: Union[str, Path, pd.DataFrame],
     regions: List[str] = NEIGHBOR_REGIONS,
@@ -290,7 +338,7 @@ def parse_volunteer_neighbor_alerts(
 
     df["started_at"] = pd.to_datetime(df["started_at"], utc=True).dt.as_unit("ns")
     df["finished_at"] = pd.to_datetime(df["finished_at"], utc=True).dt.as_unit("ns")
-    df["naive"] = df["naive"].fillna(True).astype(bool)
+    df["naive"] = _coerce_bool_series(df["naive"], default=True)
     df.loc[df["naive"], "finished_at"] = pd.NaT
 
     df = df[["region", "started_at", "finished_at", "naive"]].dropna(subset=["started_at"])

@@ -1,5 +1,6 @@
 from src.models.baselines import (
     ClimatologyBaseline,
+    ContinuationLogisticModel,
     LogisticRegressionModel,
     PersistenceBaseline,
     RollingClimatologyBaseline,
@@ -18,6 +19,7 @@ __all__ = [
     "LogisticRegressionModel",
     "CalibratedLightGBM",
     "AlertContinuationModel",
+    "ContinuationLogisticModel",
     "PlattCalibrator",
     "RegimeAwareCalibrator",
 ]

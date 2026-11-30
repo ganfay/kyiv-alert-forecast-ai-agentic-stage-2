@@ -186,3 +186,50 @@ class LogisticRegressionModel:
                 out[inact_mask] = raw_probs
 
         return np.clip(out, 1e-6, 1.0 - 1e-6)
+
+
+_CONT_LR_EXCLUDED_COLS = {
+    "kyiv_is_active_at_T",
+    "kyiv_last_alert_dur_decay",
+    "kyiv_hours_since_last_end",
+    "kyiv_onset_rate_14d",
+    "hour_of_day_kyiv",
+    "day_of_week_kyiv",
+}
+
+
+class ContinuationLogisticModel:
+    """L2 logistic regression for P(alert still active at T+1h | active at T) on log1p features."""
+
+    def __init__(self, C: float = 0.2, random_state: int = 42, exclude_cols: Optional[List[str]] = None):
+        self.C = C
+        self.random_state = random_state
+        self.exclude_cols = list(exclude_cols or [])
+        self.feature_names_: List[str] = []
+        self.pipeline_ = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(C=C, max_iter=1000, random_state=random_state)),
+            ]
+        )
+
+    def _design(self, X: pd.DataFrame) -> pd.DataFrame:
+        df = X[self.feature_names_].copy()
+        for col in self.feature_names_:
+            if col not in _LR_RAW_CYCLICAL_COLS:
+                df[col] = np.log1p(np.maximum(0.0, df[col].to_numpy(dtype=float)))
+        return df
+
+    def fit(self, X: pd.DataFrame, y_cont: pd.Series) -> "ContinuationLogisticModel":
+        """Fit on active-at-T rows only (all rows when the activity flag is absent)."""
+        if "kyiv_is_active_at_T" in X.columns:
+            mask = (X["kyiv_is_active_at_T"] == 1).to_numpy()
+            X, y_cont = X.loc[mask], y_cont.loc[mask]
+        excluded = _CONT_LR_EXCLUDED_COLS | set(self.exclude_cols)
+        self.feature_names_ = [c for c in X.columns if c not in excluded]
+        self.pipeline_.fit(self._design(X), y_cont)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        probs = self.pipeline_.predict_proba(self._design(X))[:, 1]
+        return np.clip(probs, 1e-6, 1.0 - 1e-6)

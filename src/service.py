@@ -26,6 +26,7 @@ from src.data.parser import (
     parse_kyiv_digital_html,
     parse_volunteer_neighbor_alerts,
     parse_volunteer_neighbor_starts,
+    volunteer_dataset_cutoff,
 )
 from src.features.builder import extract_single_timestamp_features
 
@@ -34,6 +35,24 @@ UTC_TZ = timezone.utc
 
 DEFAULT_MODELS_DIR = PROJECT_ROOT / "reports" / "models"
 DEFAULT_METRICS_PATH = PROJECT_ROOT / "reports" / "metrics_test.json"
+
+# Neighbor features are trusted only when the volunteer dataset covers T up to this lag.
+NEIGHBOR_MAX_LAG_HOURS = float(os.environ.get("KYIV_FORECAST_NEIGHBOR_MAX_LAG_H", "1.0"))
+
+_MODEL_CACHE: Dict[Tuple[str, int], Any] = {}
+
+
+def _load_model(path: Path) -> Any:
+    """joblib.load with an in-process cache invalidated by file mtime (cheap for bots/APIs)."""
+    path = Path(path)
+    key = (str(path.resolve()), path.stat().st_mtime_ns)
+    model = _MODEL_CACHE.get(key)
+    if model is None:
+        for stale in [k for k in _MODEL_CACHE if k[0] == key[0]]:
+            _MODEL_CACHE.pop(stale, None)
+        model = joblib.load(path)
+        _MODEL_CACHE[key] = model
+    return model
 
 _REL_OFFSET_REGEX = re.compile(
     r"^-\s*(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|год|m|min|mins|minute|minutes|хв|d|day|days|д)$"
@@ -130,6 +149,8 @@ class FreshnessInfo:
     snapshot_age_minutes: float
     volunteer_latest_event_utc: Optional[str]
     warnings: List[str] = field(default_factory=list)
+    volunteer_cutoff_utc: Optional[str] = None
+    neighbor_data_lag_hours: Optional[float] = None
 
 
 @dataclass
@@ -154,6 +175,7 @@ class ForecastResult:
     display_tz: str = "Europe/Kyiv"
     moment_t_display: Optional[pd.Timestamp] = None
     window_end_display: Optional[pd.Timestamp] = None
+    model_variant: str = "full"
 
     def to_dict(self) -> Dict[str, Any]:
         disp_t = self.moment_t_display if self.moment_t_display is not None else self.moment_t_kyiv
@@ -180,6 +202,7 @@ class ForecastResult:
             "forecast_window_display": win_disp,
             "risk_code": self.risk_code,
             "risk_label": self.risk_label,
+            "model_variant": self.model_variant,
             "kyiv_status_at_T": {
                 "is_active": self.kyiv_status.is_active,
                 "active_started_at_kyiv": self.kyiv_status.active_started_at_kyiv,
@@ -245,6 +268,12 @@ class ForecastResult:
                 "snapshot_time_utc": self.freshness.snapshot_time_utc,
                 "snapshot_age_minutes": round(self.freshness.snapshot_age_minutes, 1),
                 "volunteer_latest_event_utc": self.freshness.volunteer_latest_event_utc,
+                "volunteer_cutoff_utc": self.freshness.volunteer_cutoff_utc,
+                "neighbor_data_lag_hours": (
+                    round(self.freshness.neighbor_data_lag_hours, 2)
+                    if self.freshness.neighbor_data_lag_hours is not None
+                    else None
+                ),
             },
             "warnings": list(self.warnings),
         }
@@ -864,43 +893,75 @@ class AlertForecastService:
                 hint="Оновіть дані (`./kyiv-forecast sync -f`) або виберіть раніший timestamp.",
             )
 
+        if t_utc > snap_ts:
+            gap_min = (t_utc - snap_ts).total_seconds() / 60.0
+            warnings.append(
+                f"Знімок Kyiv Digital на {gap_min:.0f} хв старіший за T: "
+                f"тривога, оголошена в цьому проміжку, не врахована."
+            )
+
         vol_latest_ts: Optional[pd.Timestamp] = None
         if not neighbor_df.empty:
             vol_latest_ts = neighbor_df["started_at"].max()
-            if vol_latest_ts < t_utc - pd.Timedelta(hours=36):
-                warnings.append(
-                    f"Дані сусідніх областей (eTryvoga) закінчуються "
-                    f"{vol_latest_ts.strftime('%Y-%m-%d %H:%M UTC')} (>36 год до T); "
-                    f"просторові ознаки можуть бути неповними."
-                )
+        vol_cutoff = volunteer_dataset_cutoff(self.volunteer_path)
+        if vol_cutoff is None:
+            vol_cutoff = vol_latest_ts
+        neighbor_lag_h = (
+            max(0.0, (t_utc - vol_cutoff).total_seconds() / 3600.0) if vol_cutoff is not None else None
+        )
+        neighbors_stale = neighbor_lag_h is None or neighbor_lag_h > NEIGHBOR_MAX_LAG_HOURS
 
         feats_dict = extract_single_timestamp_features(t_utc, alerts_df, neighbor_df)
         X_single = pd.DataFrame([feats_dict])
+        is_active = bool(feats_dict["kyiv_is_active_at_T"])
 
-        lgbm = joblib.load(lgbm_path)
+        # Choose the model variant: neighbor features are only trustworthy when the volunteer
+        # dataset covers T; otherwise use the Kyiv-only twin trained without them.
+        model_variant = "full"
+        onset_path = lgbm_path
+        cont_path = self.models_dir / "continuation_lightgbm.joblib"
+        if neighbors_stale and model_path is None:
+            kyiv_only_onset = self.models_dir / "lightgbm_calibrated_kyiv_only.joblib"
+            kyiv_only_cont = self.models_dir / "continuation_lightgbm_kyiv_only.joblib"
+            lag_txt = f"{neighbor_lag_h:.1f} год" if neighbor_lag_h is not None else "невідомо"
+            cutoff_txt = vol_cutoff.strftime("%Y-%m-%d %H:%M UTC") if vol_cutoff is not None else "—"
+            if kyiv_only_onset.exists():
+                model_variant = "kyiv_only"
+                onset_path = kyiv_only_onset
+                if kyiv_only_cont.exists():
+                    cont_path = kyiv_only_cont
+                warnings.append(
+                    f"Дані сусідніх областей (eTryvoga) відстають від T на {lag_txt} (до {cutoff_txt}); "
+                    f"використано модель лише за даними Києва."
+                )
+            else:
+                warnings.append(
+                    f"Дані сусідніх областей (eTryvoga) відстають від T на {lag_txt} (до {cutoff_txt}), "
+                    f"а Kyiv-only модель відсутня: прогноз може бути заниженим. "
+                    f"Перенавчіть моделі (`./kyiv-forecast train`)."
+                )
+
+        lgbm = _load_model(onset_path)
         prob_lgbm = float(lgbm.predict_proba(X_single)[0])
         prob_raw = float(lgbm.predict_proba_raw(X_single)[0]) if hasattr(lgbm, "predict_proba_raw") else prob_lgbm
 
         clim_path = self.models_dir / "climatology_baseline.joblib"
         rclim_path = self.models_dir / "rolling_climatology_baseline.joblib"
         pers_path = self.models_dir / "persistence_baseline.joblib"
-        prob_clim = float(joblib.load(clim_path).predict_proba(X_single)[0]) if clim_path.exists() else 0.14
-        prob_pers = float(joblib.load(pers_path).predict_proba(X_single)[0]) if pers_path.exists() else 0.50
+        prob_clim = float(_load_model(clim_path).predict_proba(X_single)[0]) if clim_path.exists() else 0.14
+        prob_pers = float(_load_model(pers_path).predict_proba(X_single)[0]) if pers_path.exists() else 0.50
 
-        is_active = bool(feats_dict["kyiv_is_active_at_T"])
         if rclim_path.exists():
-            prob_rclim = float(joblib.load(rclim_path).predict_proba(X_single)[0])
+            prob_rclim = float(_load_model(rclim_path).predict_proba(X_single)[0])
         else:
             prob_rclim = 1.0 - 1e-6 if is_active else float(feats_dict["kyiv_onset_rate_14d"])
 
         cont_prob_1h: Optional[float] = None
         all_clear_prob_1h: Optional[float] = None
-        if is_active:
-            cont_path = self.models_dir / "continuation_lightgbm.joblib"
-            if cont_path.exists():
-                cont_model = joblib.load(cont_path)
-                cont_prob_1h = float(cont_model.predict_proba(X_single)[0])
-                all_clear_prob_1h = float(max(0.0, min(1.0, 1.0 - cont_prob_1h)))
+        if is_active and cont_path.exists():
+            cont_model = _load_model(cont_path)
+            cont_prob_1h = float(cont_model.predict_proba(X_single)[0])
+            all_clear_prob_1h = float(max(0.0, min(1.0, 1.0 - cont_prob_1h)))
 
         active_dur = float(feats_dict["kyiv_active_duration_min_at_T"])
         hours_since_end = float(feats_dict["kyiv_hours_since_last_end"])
@@ -1015,6 +1076,8 @@ class AlertForecastService:
                 snapshot_age_minutes=snap_age_min,
                 volunteer_latest_event_utc=vol_latest_ts.isoformat() if vol_latest_ts is not None else None,
                 warnings=warnings,
+                volunteer_cutoff_utc=vol_cutoff.isoformat() if vol_cutoff is not None else None,
+                neighbor_data_lag_hours=neighbor_lag_h,
             ),
             continuation_prob_1h=cont_prob_1h,
             all_clear_prob_1h=all_clear_prob_1h,
@@ -1022,4 +1085,5 @@ class AlertForecastService:
             display_tz=tz_label,
             moment_t_display=t_disp,
             window_end_display=t_next_disp,
+            model_variant=model_variant,
         )
