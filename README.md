@@ -5,8 +5,8 @@ Predicts the probability of an air raid alert in **Kyiv City** in the next hour 
 ## Quick start
 
 ```bash
-git clone https://github.com/ganfay/kyiv-alert-forecast.git
-cd kyiv-alert-forecast
+git clone https://github.com/ganfay/kyiv-alert-forecast-ai-agentic-stage-2.git
+cd kyiv-alert-forecast-ai-agentic-stage-2
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
