@@ -34,6 +34,7 @@ from src.models.registry import (
     CONTINUATION_FILE,
     MODEL_SCHEMA,
     ONSET_FILE,
+    ONSET_MODEL,
     PERSISTENCE_FILE,
     ROLLING_FILE,
     SERVED_MODEL_FILES,
@@ -214,6 +215,7 @@ class ForecastResult:
     display_tz: str = "Europe/Kyiv"
     moment_t_display: Optional[pd.Timestamp] = None
     window_end_display: Optional[pd.Timestamp] = None
+    custom_model: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         disp_t = self.moment_t_display if self.moment_t_display is not None else self.moment_t_kyiv
@@ -260,6 +262,8 @@ class ForecastResult:
                 "last_closed_duration_minutes": round(self.kyiv_status.last_closed_duration_min, 2),
                 "minutes_last_24h": round(self.kyiv_status.minutes_last_24h, 2),
             },
+            # The two "lgbm" keys keep their old names for existing readers; see "onset_model".
+            "onset_model": "custom" if self.custom_model else ONSET_MODEL,
             "forecast_probability_lgbm_calibrated": round(self.prob_calibrated, 4),
             "forecast_probability_lgbm_raw": round(self.prob_raw, 4),
             "baseline_rolling_climatology": round(self.prob_rolling_climatology, 4),
@@ -794,8 +798,10 @@ class AlertForecastService:
     ) -> List[str]:
         """Check that the trained files fit this code, this machine and this moment T."""
         path = self.models_dir / "metadata.json"
-        if own_model or not path.exists():
+        if own_model:
             return []
+        if not path.exists():
+            return ["Немає metadata.json: невідомо, коли навчено моделі. Запустіть `./kyiv-forecast train`."]
         try:
             meta = json.loads(path.read_text(encoding="utf-8"))
         except ValueError:
@@ -873,11 +879,6 @@ class AlertForecastService:
                     ),
                     hint="Приберіть `--offline` або оновіть кеш командою `./kyiv-forecast sync -f`.",
                 )
-            if not self.volunteer_path.exists():
-                raise DataStaleError(
-                    "Локальний файл сусідніх областей (volunteer_data_uk.csv) відсутній.",
-                    hint="Виконайте `./kyiv-forecast sync` з доступом до мережі.",
-                )
         elif force_refresh:
             try:
                 snapshot_path = fetch_kyiv_digital_snapshot(self.snapshots_dir, force_fetch=True)
@@ -922,32 +923,22 @@ class AlertForecastService:
             if not self.volunteer_path.exists() or vol_stale:
                 try:
                     fetch_volunteer_dataset(self.volunteer_path, force_fetch=True)
-                except Exception:
-                    if self.volunteer_path.exists():
-                        warnings.append(
-                            "Не вдалося оновити дані сусідніх областей (GitHub); використано локальний кеш."
-                        )
-                    else:
-                        raise DataSyncError(
-                            "Не вдалося завантажити volunteer_data_uk.csv і локальний кеш відсутній.",
-                            hint="Перевірте доступ до GitHub або виконайте `./kyiv-forecast sync`.",
-                        )
+                except Exception:  # shown for information only, so the forecast goes on
+                    warnings.append("Не вдалося оновити дані сусідніх областей (GitHub). На прогноз це не впливає.")
         else:
             if snapshot_path is None or snap_ts is None or t_utc > snap_ts + pd.Timedelta(minutes=5):
                 raise DataStaleError(
                     "Немає актуального знімка Kyiv Digital для заданого T.",
                     hint="Увімкніть оновлення або виконайте `./kyiv-forecast sync`.",
                 )
-            if not self.volunteer_path.exists():
-                raise DataStaleError(
-                    "Файл volunteer_data_uk.csv відсутній.",
-                    hint="Виконайте `./kyiv-forecast sync`.",
-                )
 
         assert snapshot_path is not None and snap_ts is not None
 
         alerts_df = parse_kyiv_digital_html(snapshot_path)
-        neighbor_alerts_df = parse_volunteer_neighbor_alerts(self.volunteer_path)
+        has_neighbors = self.volunteer_path.exists()
+        neighbor_alerts_df = parse_volunteer_neighbor_alerts(
+            self.volunteer_path if has_neighbors else pd.DataFrame(columns=["region", "started_at"])
+        )
         neighbor_df = neighbor_alerts_df[["region", "started_at"]]
 
         if t_utc > snap_ts + pd.Timedelta(minutes=5):
@@ -969,7 +960,7 @@ class AlertForecastService:
         vol_latest_ts: Optional[pd.Timestamp] = None
         if not neighbor_df.empty:
             vol_latest_ts = neighbor_df["started_at"].max()
-        vol_cutoff = volunteer_dataset_cutoff(self.volunteer_path)
+        vol_cutoff = volunteer_dataset_cutoff(self.volunteer_path) if has_neighbors else None
         if vol_cutoff is None:
             vol_cutoff = vol_latest_ts
         neighbor_lag_h = (
@@ -1124,4 +1115,5 @@ class AlertForecastService:
             display_tz=tz_label,
             moment_t_display=t_disp,
             window_end_display=t_next_disp,
+            custom_model=model_path is not None,
         )

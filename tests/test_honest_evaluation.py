@@ -12,9 +12,10 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from src.data.parser import parse_kyiv_digital_html, parse_volunteer_neighbor_starts
-from src.features.builder import FEATURE_COLUMNS, NEIGHBOR_FEATURE_COLUMNS
+from src.features.builder import FEATURE_COLUMNS, NEIGHBOR_FEATURE_COLUMNS, extract_single_timestamp_features
 from src.models import DurationTableBaseline, RegimeAwareCalibrator
 import src.models.lgbm as lgbm_module
 from src.models.registry import (
@@ -24,7 +25,7 @@ from src.models.registry import (
     SERVED_MODEL_FILES,
     library_versions,
 )
-from src.service import ModelNotReadyError
+from src.service import AlertForecastService, ModelNotReadyError
 from src.skill import pooled_skill, skill_table
 import src.train_and_evaluate as tae
 from tests.test_cli_and_service import _setup_fixture_workspace
@@ -308,3 +309,121 @@ def test_dataset_loader_passes_the_age_limit_to_the_fetcher(monkeypatch):
     with pytest.raises(RuntimeError, match="stop here"):
         tae.load_datasets(max_age_seconds=5.0)
     assert seen["kyiv_max_age_seconds"] == seen["volunteer_max_age_seconds"] == 5.0
+
+
+# --- from training to the live answer -------------------------------------------------------
+
+
+@pytest.fixture
+def trained_service(tmp_path, synthetic_pipeline):
+    """Real training on synthetic history, then the real service on the files it saved."""
+    _, snap_ts, alerts, _ = tae.load_datasets()
+    tae.run_training(reports_dir=tmp_path / "reports", quiet=True)
+    rows = []
+    for a in alerts.itertuples():
+        for ts, text in ((a.started_at, "🔴 Повітряна тривога!"), (a.finished_at, "🟢 Відбій тривоги")):
+            rows.append(f"<tr><td>{ts.tz_convert('Europe/Kyiv'):%H:%M %d.%m.%y}</td><td>{text}</td><td></td></tr>")
+    snaps = tmp_path / "snapshots"
+    snaps.mkdir()
+    (snaps / f"stats_{snap_ts:%Y%m%dT%H%M%SZ}.html").write_text("<table>" + "".join(rows[::-1]) + "</table>", "utf-8")
+    svc = AlertForecastService(
+        snapshots_dir=snaps, volunteer_path=tmp_path / "missing.csv",
+        models_dir=tmp_path / "reports" / "models", metrics_path=tmp_path / "reports" / "metrics_test.json",
+    )
+    return svc, snap_ts, alerts
+
+
+def test_training_output_drives_the_live_forecast_without_neighbor_file(trained_service):
+    svc, snap_ts, alerts = trained_service
+    now = snap_ts.to_pydatetime()
+    onset, cont = (joblib.load(svc.models_dir / f) for f in (ONSET_FILE, CONTINUATION_FILE))
+    assert type(onset).__name__ == "LogisticRegressionModel"
+    assert type(cont).__name__ == "ContinuationLogisticModel"
+    assert onset.calibrator_ is not None
+
+    last = alerts.iloc[-5]
+    quiet = svc.predict(last.started_at - pd.Timedelta(minutes=5), offline=True, now_utc=now)
+    active = svc.predict(last.started_at + pd.Timedelta(minutes=2), offline=True, now_utc=now)
+    empty = pd.DataFrame({"region": [], "started_at": pd.to_datetime([], utc=True)})
+    X = pd.DataFrame([extract_single_timestamp_features(quiet.moment_t_utc, alerts, empty)])
+    Xa = pd.DataFrame([extract_single_timestamp_features(active.moment_t_utc, alerts, empty)])
+    assert not quiet.kyiv_status.is_active and active.kyiv_status.is_active
+    assert quiet.prob_calibrated == pytest.approx(onset.predict_proba(X)[0])
+    assert quiet.prob_raw == pytest.approx(onset.predict_proba_raw(X)[0])
+    assert quiet.prob_raw != pytest.approx(quiet.prob_calibrated, abs=1e-6)
+    assert quiet.continuation_prob_1h is None
+    assert active.continuation_prob_1h == pytest.approx(cont.predict_proba(Xa)[0])
+
+
+def test_late_neighbor_data_does_not_age_the_served_models(tmp_path, synthetic_pipeline, monkeypatch):
+    path, snap_ts, alerts, neighbors = tae.load_datasets()
+    late = neighbors[neighbors["started_at"] < snap_ts - pd.Timedelta(days=20)]
+    monkeypatch.setattr(tae, "load_datasets", lambda *a, **k: (path, snap_ts, alerts, late))
+    meta = tae.run_training(reports_dir=tmp_path, quiet=True)
+    assert pd.Timestamp(meta["served_trained_until"]) == snap_ts.floor("h")
+
+
+def test_continuation_models_learn_from_val_and_are_scored_on_their_target(synthetic_pipeline, monkeypatch):
+    seen = []
+    fit = tae.ContinuationLogisticModel.fit
+    monkeypatch.setattr(
+        tae.ContinuationLogisticModel, "fit", lambda self, X, y: (seen.append(X.index.max()), fit(self, X, y))[1]
+    )
+    _, snap_ts, alerts, neighbors = tae.load_datasets()
+    end = snap_ts.floor("h")
+    df = tae.build_dataset(alerts, neighbors, end - pd.Timedelta(days=90), end, snap_ts)
+    tae.fit_model_suite(*tae._xy(df[:-500]), *tae._xy(df[-500:]))
+    assert seen and all(last == df.index[-1] for last in seen)
+
+
+def test_backtest_pools_continuation_on_its_own_target(tmp_path, synthetic_pipeline, monkeypatch):
+    frames = []
+    real = tae.skill_table
+    monkeypatch.setattr(tae, "skill_table", lambda f, *a, **k: (frames.append(f), real(f, *a, **k))[1])
+    summary = tae.run_backtest(n_windows=2, window_days=14, reports_dir=tmp_path, quiet=True)
+    cont = next(f for f in frames if "ContinuationLightGBM" in f)
+    windows = [w["alert_continuation_1h"]["ContinuationLightGBM"] for w in summary["windows"]]
+    expected = sum(w["positive_rate"] * w["n_samples"] for w in windows) / sum(w["n_samples"] for w in windows)
+    assert cont["y"].mean() == pytest.approx(expected, abs=1e-3)
+    assert 0 < cont["y"].mean() < 1  # on the onset target every active hour is 1
+
+
+def test_bootstrap_resamples_whole_weeks_for_model_and_reference_together():
+    """Model error is exactly half the reference error in every week, and weeks differ a lot."""
+    idx = pd.date_range("2026-01-01", periods=24 * 7 * 6, freq="1h", tz="UTC")
+    week = np.arange(len(idx)) // (24 * 7)
+    y = pd.Series(0.0, index=idx)
+    ref = pd.Series(0.1 * (week + 1), index=idx)
+    res = pooled_skill(y, ref * np.sqrt(0.5), ref, rounds=500)
+    assert res["ci95"] == pytest.approx([0.5, 0.5])  # paired: no noise from the reference
+
+    good_week = pd.Series(np.where(week == 0, 0.0, 0.5), index=idx)
+    res = pooled_skill(y, good_week, pd.Series(0.5, index=idx), rounds=2000)
+    assert res["bss"] == pytest.approx(1 / 6, abs=1e-3)
+    assert res["ci95"][0] == 0.0 and res["ci95"][1] >= 0.49  # 6 blocks, not 1008 "independent" hours
+
+
+def test_duration_table_uses_active_hours_and_exact_bin_edges():
+    idx = pd.date_range("2026-01-01", periods=300, freq="1h", tz="UTC")
+    dur = np.tile([15.0, 16.0, 0.0], 100)
+    X = pd.DataFrame({"kyiv_is_active_at_T": (dur > 0).astype(float), "kyiv_active_duration_min_at_T": dur}, index=idx)
+    y = pd.Series(np.tile([1, 0, 0], 100), index=idx)  # the quiet rows would drag the first bin down
+    table = DurationTableBaseline().fit(X, y)
+    up_to_15, up_to_30 = table.predict_proba(X.iloc[:2])
+    assert up_to_15 == pytest.approx((100 + 5) / 110) and up_to_30 == pytest.approx(5 / 110)
+
+
+def test_train_explains_network_and_cache_problems(tmp_path, monkeypatch, capsys):
+    from src.cli import main
+
+    svc = _setup_fixture_workspace(tmp_path)
+
+    def offline(**kwargs):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr("src.cli.run_training", offline)
+    assert main(["train"], service=svc) == 1
+    assert "--offline" in capsys.readouterr().err
+    svc.volunteer_path.unlink()
+    assert main(["train", "--offline"], service=svc) == 1
+    assert "кешу даних немає" in capsys.readouterr().err

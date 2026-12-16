@@ -9,14 +9,17 @@ import sys
 import time
 from typing import Dict, List, Optional
 
+import requests
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.data.fetcher import ProgressCallback
+from src.data.fetcher import ProgressCallback, get_latest_snapshot
 from src.models.registry import ONSET_FILE
 from src.service import (
     AlertForecastService,
+    DataStaleError,
     ForecastError,
     ForecastResult,
     SystemStatus,
@@ -177,7 +180,8 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
                 f"(шанс відбою за 1 год: {clear_pct})"
             )
     else:
-        lines.append(f"    ├─ {'Калібрована (лог. регресія):':<34}{res.prob_calibrated * 100:5.1f}%")
+        title = "Калібрована (власна модель):" if res.custom_model else "Калібрована (лог. регресія):"
+        lines.append(f"    ├─ {title:<34}{res.prob_calibrated * 100:5.1f}%")
         lines.append(f"    ├─ Сира оцінка (без калібрування):  {res.prob_raw * 100:5.1f}%")
         lines.append(f"    ├─ Кліматологія 14д (Rolling):      {res.prob_rolling_climatology * 100:5.1f}%")
         lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
@@ -214,8 +218,8 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
     lag_h = res.freshness.neighbor_data_lag_hours
     if lag_h is None or lag_h > 0.5:
         lines.append(
-            pal.dim("       ℹ️  Ці дані публікують із запізненням: «0» може означати «ще не опубліковано». "
-                    "На прогноз вони не впливають.")
+            pal.dim("       ℹ️  Ці дані публікують із запізненням: «0» може означати «ще не опубліковано»."
+                    + ("" if res.custom_model else " На прогноз вони не впливають."))
         )
 
     if res.warnings:
@@ -712,6 +716,11 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
             return 0
 
         if cmd == "train":
+            if args.offline and not (get_latest_snapshot(svc.snapshots_dir) and svc.volunteer_path.exists()):
+                raise DataStaleError(
+                    "Локального кешу даних немає, тому навчити моделі без мережі не вийде.",
+                    hint="Запустіть `./kyiv-forecast train` без `--offline`.",
+                )
             run_training(
                 refresh=args.refresh,
                 latest=args.latest,
@@ -760,6 +769,10 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
         print(f"\n❌ Помилка: {err.message}", file=sys.stderr)
         if err.hint:
             print(f"💡 Підказка: {err.hint}", file=sys.stderr)
+        return 1
+    except requests.RequestException as exc:
+        print(f"\n❌ Помилка: не вдалося завантажити дані ({type(exc).__name__}).", file=sys.stderr)
+        print("💡 Підказка: перевірте інтернет або додайте `--offline`, щоб взяти локальний кеш.", file=sys.stderr)
         return 1
     except Exception as exc:
         if getattr(args, "debug", False):

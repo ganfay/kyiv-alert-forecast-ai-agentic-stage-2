@@ -610,8 +610,9 @@ def run_training(
     if production_refit:
         t_stage = time.perf_counter()
         _stage(f"⏳ [5/{n_steps}] Перенавчання робочих моделей на всіх даних до кінця спостережень...")
+        # Not limited by the neighbor data: the served models do not use it, and it can lag for days.
         p_train_start, p_val_start, _, p_end = compute_dynamic_splits(
-            snap_ts, neighbor_max_ts=neighbor_max_ts, train_start=train_start, val_days=28, test_days=0
+            snap_ts, train_start=train_start, val_days=28, test_days=0
         )
         df_prod = build_dataset(alerts_df, neighbor_df, p_train_start, p_end, snap_ts)
         p_tr, p_va, _ = split_time_series(
