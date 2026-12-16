@@ -21,6 +21,7 @@ from src.models import (
     RegimeAwareCalibrator,
     RollingClimatologyBaseline,
 )
+from src.models.registry import CONTINUATION_FILE, ONSET_FILE
 from src.service import (
     AlertForecastService,
     DataStaleError,
@@ -108,8 +109,8 @@ def _setup_fixture_workspace(tmp_path: Path):
     joblib.dump(clim, models_dir / "climatology_baseline.joblib")
     joblib.dump(rclim, models_dir / "rolling_climatology_baseline.joblib")
     joblib.dump(pers, models_dir / "persistence_baseline.joblib")
-    joblib.dump(lgbm, models_dir / "lightgbm_calibrated.joblib")
-    joblib.dump(cont_lgbm, models_dir / "continuation_lightgbm.joblib")
+    joblib.dump(lgbm, models_dir / ONSET_FILE)
+    joblib.dump(cont_lgbm, models_dir / CONTINUATION_FILE)
 
     svc = AlertForecastService(
         snapshots_dir=snapshots_dir,
@@ -149,7 +150,7 @@ def test_future_and_missing_model_errors(tmp_path: Path):
     with pytest.raises(FutureTimestampError):
         svc.predict(timestamp="2026-11-13 05:00:00Z", offline=True, now_utc=now)
 
-    (tmp_path / "models" / "lightgbm_calibrated.joblib").unlink()
+    (tmp_path / "models" / ONSET_FILE).unlink()
     with pytest.raises(ModelNotReadyError):
         svc.predict(timestamp="2026-11-13 02:30:00Z", offline=True, now_utc=now)
 

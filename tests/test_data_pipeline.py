@@ -59,17 +59,6 @@ def test_parse_kyiv_digital_html_core_subminute_and_long_single_line():
 
 def test_parse_kyiv_digital_dst_autumn_fold():
     """Autumn DST rollback (03:00-03:59 twice) must resolve fold=1 and never yield negative duration."""
-    html = """
-    <table>
-      <tr><td>03:40 25.10.26</td><td>🟢 Відбій тривоги</td><td>1\xa0годину 30\xa0хвилин</td></tr>
-      <tr><td>03:10 25.10.26</td><td>🔴 Повітряна тривога!</td><td></td></tr>
-      <tr><td>03:20 25.10.26</td><td>🟢 Відбій тривоги</td><td>50\xa0хвилин</td></tr>
-      <tr><td>03:30 25.10.26</td><td>🔴 Повітряна тривога!</td><td></td></tr>
-    </table>
-    """
-    # Note: 03:30 EEST -> 03:20 EET is older? Actually wait: in chronological order,
-    # if 03:30 EEST (00:30 UTC) -> 03:20 EET (01:20 UTC), that's 50 min.
-    # Let's test both cases in separate HTML tables cleanly.
     html_cross_fold = """
     <table>
       <tr><td>03:20 25.10.26</td><td>🟢 Відбій тривоги</td><td>50\xa0хвилин</td></tr>
@@ -141,7 +130,7 @@ def test_compute_target_snapshot_guard_and_subminute():
             }
         ]
     )
-    snap_ts = pd.Timestamp("2026-08-01 13:00:00", tz="UTC")
+    snap_ts = pd.Timestamp("2026-08-01 14:00:00", tz="UTC")
     valid_grid = make_hourly_grid(
         pd.Timestamp("2026-08-01 11:00:00", tz="UTC"),
         pd.Timestamp("2026-08-01 14:00:00", tz="UTC"),
@@ -155,6 +144,9 @@ def test_compute_target_snapshot_guard_and_subminute():
     )
     with pytest.raises(ValueError, match="snapshot"):
         compute_target(future_grid, alerts, snapshot_time_utc=snap_ts)
+    # One minute short of a full last hour: its label is still unknown
+    with pytest.raises(ValueError, match="snapshot"):
+        compute_target(valid_grid, alerts, snapshot_time_utc=snap_ts - pd.Timedelta(minutes=1))
 
 
 def test_grid_partition_integrity():

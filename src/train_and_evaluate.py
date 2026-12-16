@@ -76,10 +76,19 @@ from src.models import (
     CalibratedLightGBM,
     ClimatologyBaseline,
     ContinuationLogisticModel,
+    DurationTableBaseline,
     LogisticRegressionModel,
     PersistenceBaseline,
     RollingClimatologyBaseline,
 )
+from src.models.registry import (
+    CONTINUATION_MODEL,
+    MODEL_SCHEMA,
+    ONSET_MODEL,
+    SERVED_MODEL_FILES,
+    library_versions,
+)
+from src.skill import skill_table
 
 logger = logging.getLogger(__name__)
 
@@ -148,24 +157,14 @@ def _resolve_split_boundaries(
     return TRAIN_START, VAL_START, TEST_START, TEST_END
 
 
-# Files the service loads at inference time (all produced by fit_model_suite).
-SERVED_MODEL_FILES: Dict[str, str] = {
-    "LightGBM": "lightgbm_calibrated.joblib",
-    "LightGBM_KyivOnly": "lightgbm_calibrated_kyiv_only.joblib",
-    "ContinuationLightGBM": "continuation_lightgbm.joblib",
-    "ContinuationLightGBM_KyivOnly": "continuation_lightgbm_kyiv_only.joblib",
-    "ContinuationLogistic": "continuation_logistic.joblib",
-    "Climatology": "climatology_baseline.joblib",
-    "RollingClimatology": "rolling_climatology_baseline.joblib",
-    "Persistence": "persistence_baseline.joblib",
-    "LogisticRegression": "logistic_regression.joblib",
-}
+LATEST_WINDOWS = 4
 
 ONSET_MODEL_NAMES = (
     "Climatology",
     "RollingClimatology",
     "Persistence",
     "LogisticRegression",
+    "LogisticRegression_KyivOnly",
     "LightGBM",
     "LightGBM_KyivOnly",
 )
@@ -181,12 +180,15 @@ def load_datasets(
     snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
     volunteer_path: Path = DEFAULT_VOLUNTEER_CSV,
     progress_callback: Optional[ProgressCallback] = None,
+    max_age_seconds: Optional[float] = None,
 ) -> Tuple[Path, pd.Timestamp, pd.DataFrame, pd.DataFrame]:
     """Sync and parse both datasets; returns (snapshot_path, snapshot_ts, kyiv_alerts, neighbor_starts)."""
     snapshot, neighbor_csv = sync_datasets(
         snapshots_dir=snapshots_dir,
         volunteer_path=volunteer_path,
         force_fetch=refresh,
+        kyiv_max_age_seconds=max_age_seconds,
+        volunteer_max_age_seconds=max_age_seconds,
         progress_callback=progress_callback,
     )
     snap_ts = pd.Timestamp(parse_snapshot_timestamp(snapshot))
@@ -249,6 +251,10 @@ def fit_model_suite(
     models["Persistence"] = PersistenceBaseline().fit(X_train, y_train)
     models["LogisticRegression"] = LogisticRegressionModel().fit_and_calibrate(X_train, y_train, X_val, y_val)
 
+    models["LogisticRegression_KyivOnly"] = LogisticRegressionModel(
+        exclude_cols=NEIGHBOR_FEATURE_COLUMNS
+    ).fit_and_calibrate(X_train, y_train, X_val, y_val)
+
     for name, excl in (("LightGBM", None), ("LightGBM_KyivOnly", NEIGHBOR_FEATURE_COLUMNS)):
         m = CalibratedLightGBM(exclude_cols=excl)
         tuning[f"onset_{name}"] = m.fit_and_tune(X_train, y_train, X_val, y_val)
@@ -265,6 +271,11 @@ def fit_model_suite(
     X_trva = pd.concat([X_train, X_val])
     yc_trva = pd.concat([yc_train, yc_val])
     models["ContinuationLogistic"] = ContinuationLogisticModel().fit(X_trva, yc_trva)
+
+    models["ContinuationLogistic_KyivOnly"] = ContinuationLogisticModel(
+        exclude_cols=NEIGHBOR_FEATURE_COLUMNS
+    ).fit(X_trva, yc_trva)
+    models["ContinuationDurationTable"] = DurationTableBaseline().fit(X_trva, yc_trva)
 
     act_tr = (X_train["kyiv_is_active_at_T"] == 1).to_numpy()
     models["cont_clim_rate"] = float(yc_train.loc[act_tr].mean()) if act_tr.any() else 0.5
@@ -299,13 +310,16 @@ def evaluate_suite(
         )
 
     continuation: Dict[str, Any] = {}
+    cont_preds: Dict[str, np.ndarray] = {}
     if mask_active.sum() > 0:
         X_act = X_test.loc[mask_active]
         y_c = yc_test.loc[mask_active].to_numpy()
         cont_preds = {
             "ContinuationClimatology": np.full(len(X_act), models["cont_clim_rate"], dtype=float),
             "ContinuationRolling14d": roll_cont_test.loc[X_act.index].to_numpy(),
+            "ContinuationDurationTable": models["ContinuationDurationTable"].predict_proba(X_act),
             "ContinuationLogistic": models["ContinuationLogistic"].predict_proba(X_act),
+            "ContinuationLogistic_KyivOnly": models["ContinuationLogistic_KyivOnly"].predict_proba(X_act),
             "ContinuationLightGBM": models["ContinuationLightGBM"].predict_proba(X_act),
             "ContinuationLightGBM_KyivOnly": models["ContinuationLightGBM_KyivOnly"].predict_proba(X_act),
         }
@@ -321,6 +335,7 @@ def evaluate_suite(
         "new_alert_onset": onset,
         "alert_continuation_1h": continuation,
         "test_preds": test_preds,
+        "cont_preds": cont_preds,
         "mask_inactive": mask_inactive,
     }
 
@@ -349,14 +364,14 @@ def _save_figures(
         "Climatology": "gray",
         "RollingClimatology": "#8c564b",
         "Persistence": "orange",
-        "LogisticRegression": "blue",
+        ONSET_MODEL: "blue",
         "LightGBM": "green",
     }
 
     # Figure 1: ROC & PR Curves on Subset A (New Alert Onset — the non-trivial ML task)
     y_te_inact = y_test.values[mask_inactive]
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+    for name in ("Climatology", "RollingClimatology", ONSET_MODEL, "LightGBM"):
         p_sub = test_preds[name][mask_inactive]
         fpr, tpr, _ = roc_curve(y_te_inact, p_sub)
         auc_val = roc_auc_score(y_te_inact, p_sub)
@@ -367,7 +382,7 @@ def _save_figures(
     axes[0].set_ylabel("True Positive Rate", fontsize=11)
     axes[0].legend(loc="lower right")
 
-    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+    for name in ("Climatology", "RollingClimatology", ONSET_MODEL, "LightGBM"):
         p_sub = test_preds[name][mask_inactive]
         prec, rec, _ = precision_recall_curve(y_te_inact, p_sub)
         pr_val = average_precision_score(y_te_inact, p_sub)
@@ -390,7 +405,7 @@ def _save_figures(
 
     # Figure 2: Calibration Curves (Overall + Subset A)
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+    for name in ("Climatology", "RollingClimatology", ONSET_MODEL, "LightGBM"):
         prob_true, prob_pred = calibration_curve(y_test, test_preds[name], n_bins=8, strategy="uniform")
         axes[0].plot(prob_pred, prob_true, marker="o", label=name, color=colors[name], lw=2)
     axes[0].plot([0, 1], [0, 1], "k--", label="Perfectly Calibrated", alpha=0.7)
@@ -399,7 +414,7 @@ def _save_figures(
     axes[0].set_ylabel("Fraction of Positives", fontsize=11)
     axes[0].legend(loc="upper left")
 
-    for name in ("Climatology", "RollingClimatology", "LogisticRegression", "LightGBM"):
+    for name in ("Climatology", "RollingClimatology", ONSET_MODEL, "LightGBM"):
         prob_true, prob_pred = calibration_curve(
             y_te_inact, test_preds[name][mask_inactive], n_bins=8, strategy="uniform"
         )
@@ -433,7 +448,7 @@ def _save_figures(
 
     t_idx = y_test.index[t_mask]
     y_sub = y_test[t_mask]
-    p_lgbm_sub = test_preds["LightGBM"][t_mask]
+    p_served_sub = test_preds[ONSET_MODEL][t_mask]
     p_rclim_sub = test_preds["RollingClimatology"][t_mask]
 
     fig, ax = plt.subplots(figsize=(15, 6))
@@ -446,7 +461,7 @@ def _save_figures(
         step="post",
         label="Actual Alert Active in [T, T+1h)",
     )
-    ax.plot(t_idx, p_lgbm_sub, label="LightGBM (Regime-Calibrated)", color="darkgreen", lw=2)
+    ax.plot(t_idx, p_served_sub, label=f"{ONSET_MODEL} (served)", color="blue", lw=2)
     ax.plot(t_idx, p_rclim_sub, label="Rolling Climatology (14d)", color="#8c564b", lw=1.5, linestyle="--")
 
     ax.set_title(
@@ -481,6 +496,7 @@ def run_training(
     progress_callback: Optional[ProgressCallback] = None,
     quiet: bool = False,
     production_refit: bool = True,
+    max_age_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Evaluate all models on a chronological Test split, then refit served models on all data.
 
@@ -497,7 +513,7 @@ def run_training(
     t_stage = time.perf_counter()
     _stage(f"⏳ [1/{n_steps}] Завантаження та синхронізація датасетів...")
     snapshot, snap_ts, alerts_df, neighbor_df = load_datasets(
-        refresh, snapshots_dir, volunteer_path, progress_callback
+        refresh, snapshots_dir, volunteer_path, progress_callback, max_age_seconds=max_age_seconds
     )
     logger.info(
         "Parsed %d Kyiv alerts (snapshot %s) and %d neighbor starts.",
@@ -614,6 +630,9 @@ def run_training(
 
     save_models(served_models, models_dir)
     metadata = {
+        "model_schema": MODEL_SCHEMA,
+        "library_versions": library_versions(),
+        "served_models": {"onset": ONSET_MODEL, "continuation": CONTINUATION_MODEL},
         "trained_at_utc": datetime.now(timezone.utc).isoformat(),
         "snapshot_file": snapshot.name,
         "snapshot_time_utc": snap_ts.isoformat(),
@@ -627,13 +646,13 @@ def run_training(
         "n_features": len(X_train.columns),
         "feature_names": list(X_train.columns),
         "neighbor_feature_names": list(NEIGHBOR_FEATURE_COLUMNS),
-        "brier_test": results_overall["LightGBM"]["brier_score"],
-        "roc_auc_test": results_overall["LightGBM"]["roc_auc"],
-        "onset_brier_test": results_inactive["LightGBM"]["brier_score"],
-        "onset_roc_auc_test": results_inactive["LightGBM"]["roc_auc"],
-        "onset_bss_vs_rolling_clim": results_inactive["LightGBM"]["bss_vs_rolling_clim"],
-        "continuation_brier_test": results_continuation.get("ContinuationLightGBM", {}).get("brier_score"),
-        "continuation_roc_auc_test": results_continuation.get("ContinuationLightGBM", {}).get("roc_auc"),
+        "brier_test": results_overall[ONSET_MODEL]["brier_score"],
+        "roc_auc_test": results_overall[ONSET_MODEL]["roc_auc"],
+        "onset_brier_test": results_inactive[ONSET_MODEL]["brier_score"],
+        "onset_roc_auc_test": results_inactive[ONSET_MODEL]["roc_auc"],
+        "onset_bss_vs_rolling_clim": results_inactive[ONSET_MODEL]["bss_vs_rolling_clim"],
+        "continuation_brier_test": results_continuation.get(CONTINUATION_MODEL, {}).get("brier_score"),
+        "continuation_roc_auc_test": results_continuation.get(CONTINUATION_MODEL, {}).get("roc_auc"),
     }
     (models_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
@@ -676,6 +695,8 @@ def run_backtest(
     df_all = build_dataset(alerts_df, neighbor_df, TRAIN_START, data_end, snap_ts)
 
     windows: List[Dict[str, Any]] = []
+    onset_rows: List[pd.DataFrame] = []
+    cont_rows: List[pd.DataFrame] = []
     for k in range(n_windows):
         test_end = data_end - k * window
         test_start = test_end - window
@@ -690,6 +711,16 @@ def run_backtest(
         models, _ = fit_model_suite(*_xy(tr), *_xy(va))
         roll_cont = rolling_continuation_rate(df_all, models["cont_clim_rate"])
         ev = evaluate_suite(models, *_xy(te), roll_cont)
+        inactive = ev["mask_inactive"]
+        onset_rows.append(
+            pd.DataFrame(ev["test_preds"], index=te.index)[inactive].assign(y=te["target"][inactive], window=k)
+        )
+        if ev["cont_preds"]:
+            cont_rows.append(
+                pd.DataFrame(ev["cont_preds"], index=te.index[~inactive]).assign(
+                    y=te["target_cont"][~inactive], window=k
+                )
+            )
         windows.append(
             {
                 "test_start": test_start.isoformat(),
@@ -700,7 +731,7 @@ def run_backtest(
         )
         _stage(
             f"✓ Вікно {k + 1}/{n_windows}: {test_start.strftime('%Y-%m-%d')} → {test_end.strftime('%Y-%m-%d')} "
-            f"| onset BSS LGBM vs Roll14d = {ev['new_alert_onset']['LightGBM'].get('bss_vs_rolling_clim')} "
+            f"| onset BSS served vs Roll14d = {ev['new_alert_onset'][ONSET_MODEL].get('bss_vs_rolling_clim')} "
             f"({time.perf_counter() - t0:.1f}s)"
         )
 
@@ -722,6 +753,19 @@ def run_backtest(
             }
         return out
 
+    def _pooled(rows: List[pd.DataFrame], reference: str) -> Dict[str, Any]:
+        if not rows:
+            return {}
+        frame = pd.concat(rows).sort_index()
+        names = [c for c in frame.columns if c not in ("y", "window")]
+        return skill_table(frame, names, target="y", reference=reference, latest_windows=LATEST_WINDOWS)
+
+    pooled = {
+        "new_alert_onset_vs_rolling_14d": _pooled(onset_rows, "RollingClimatology"),
+        "alert_continuation_1h_vs_rolling_14d": _pooled(cont_rows, "ContinuationRolling14d"),
+        "alert_continuation_1h_vs_duration_table": _pooled(cont_rows, "ContinuationDurationTable"),
+    }
+
     summary = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "snapshot_file": snapshot.name,
@@ -729,6 +773,7 @@ def run_backtest(
         "n_windows": len(windows),
         "summary_new_alert_onset": _summarize("new_alert_onset"),
         "summary_alert_continuation_1h": _summarize("alert_continuation_1h"),
+        "pooled_skill": pooled,
         "windows": windows,
     }
     out_path = Path(reports_dir) / "backtest.json"
@@ -742,6 +787,16 @@ def run_backtest(
         print("=" * 102)
         _print_table("\n--- SUBSET A: NEW ALERT ONSET ---", summary["summary_new_alert_onset"], cols)
         _print_table("\n--- SUBSET B: CONTINUATION AT T+1h ---", summary["summary_alert_continuation_1h"], cols)
+        for title, table in pooled.items():
+            print(f"\n--- POOLED SKILL, 95% weekly bootstrap: {title} ---")
+            for name, parts in table.items():
+                cells = [
+                    f"{part}: {v['bss']:+.1%} [{v['ci95'][0]:+.1%}, {v['ci95'][1]:+.1%}]{' *' if v['proven'] else ''}"
+                    for part, v in parts.items()
+                    if v["ci95"]
+                ]
+                print(f"  {name:32s} " + " | ".join(cells))
+        print("  * the whole interval is above zero")
         print(f"\n  - Saved: {out_path}")
     summary["path"] = str(out_path)
     return summary

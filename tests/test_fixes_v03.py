@@ -134,56 +134,6 @@ def test_prune_snapshots_keeps_newest(tmp_path: Path):
     assert prune_snapshots(tmp_path, keep=0) == 0
 
 
-def _add_kyiv_only_models(svc):
-    """Mark Kyiv-only twins by copying the fixture models with a recognizable attribute."""
-    for src_name, dst_name in (
-        ("lightgbm_calibrated.joblib", "lightgbm_calibrated_kyiv_only.joblib"),
-        ("continuation_lightgbm.joblib", "continuation_lightgbm_kyiv_only.joblib"),
-    ):
-        model = joblib.load(svc.models_dir / src_name)
-        model.variant_tag = "kyiv_only"
-        joblib.dump(model, svc.models_dir / dst_name)
-
-
-def test_service_uses_full_model_when_neighbors_are_fresh(tmp_path: Path):
-    svc = _setup_fixture_workspace(tmp_path)
-    _add_kyiv_only_models(svc)
-    # Fixture volunteer data is complete up to 03:20Z (verified all-clear), T = 03:10Z
-    res = svc.predict("2026-11-13 03:10:00+00:00", offline=True)
-    assert res.model_variant == "full"
-    assert res.freshness.neighbor_data_lag_hours == pytest.approx(0.0)
-    assert not any("eTryvoga" in w for w in res.warnings)
-
-
-def test_service_falls_back_to_kyiv_only_when_neighbors_lag(tmp_path: Path):
-    svc = _setup_fixture_workspace(tmp_path)
-    _add_kyiv_only_models(svc)
-    svc.volunteer_path.write_text(
-        "region,started_at,finished_at,naive\n"
-        "Сумська область,2026-11-12 15:00:00+00:00,2026-11-12 15:30:00+00:00,True\n",
-        encoding="utf-8",
-    )
-    res = svc.predict("2026-11-13 03:10:00+00:00", offline=True)
-    assert res.model_variant == "kyiv_only"
-    assert res.freshness.neighbor_data_lag_hours == pytest.approx(12.1667, abs=1e-3)
-    assert any("лише за даними Києва" in w for w in res.warnings)
-    d = res.to_dict()
-    assert d["model_variant"] == "kyiv_only"
-    assert d["data_freshness"]["neighbor_data_lag_hours"] == pytest.approx(12.17, abs=0.01)
-
-
-def test_service_warns_when_kyiv_only_models_missing(tmp_path: Path):
-    svc = _setup_fixture_workspace(tmp_path)
-    svc.volunteer_path.write_text(
-        "region,started_at,finished_at,naive\n"
-        "Сумська область,2026-11-12 15:00:00+00:00,2026-11-12 15:30:00+00:00,True\n",
-        encoding="utf-8",
-    )
-    res = svc.predict("2026-11-13 03:10:00+00:00", offline=True)
-    assert res.model_variant == "full"
-    assert any("Kyiv-only модель відсутня" in w for w in res.warnings)
-
-
 def test_service_warns_about_gap_after_snapshot(tmp_path: Path):
     svc = _setup_fixture_workspace(tmp_path)
     res = svc.predict("2026-11-13 03:15:00+00:00", offline=True)  # snapshot 03:12:21Z
@@ -225,7 +175,7 @@ def _synthetic_history(days: int = 260, seed: int = 11):
 def synthetic_pipeline(monkeypatch):
     alerts, neigh, snap_ts = _synthetic_history()
 
-    def fake_load(refresh=False, snapshots_dir=None, volunteer_path=None, progress_callback=None):
+    def fake_load(refresh=False, snapshots_dir=None, volunteer_path=None, progress_callback=None, max_age_seconds=None):
         return Path("stats_synthetic.html"), snap_ts, alerts, neigh
 
     small_grid = [

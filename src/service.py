@@ -29,6 +29,16 @@ from src.data.parser import (
     volunteer_dataset_cutoff,
 )
 from src.features.builder import extract_single_timestamp_features
+from src.models.registry import (
+    CLIMATOLOGY_FILE,
+    CONTINUATION_FILE,
+    MODEL_SCHEMA,
+    ONSET_FILE,
+    PERSISTENCE_FILE,
+    ROLLING_FILE,
+    SERVED_MODEL_FILES,
+    library_versions,
+)
 
 KYIV_TZ = zoneinfo.ZoneInfo("Europe/Kyiv")
 UTC_TZ = timezone.utc
@@ -36,8 +46,12 @@ UTC_TZ = timezone.utc
 DEFAULT_MODELS_DIR = PROJECT_ROOT / "reports" / "models"
 DEFAULT_METRICS_PATH = PROJECT_ROOT / "reports" / "metrics_test.json"
 
-# Neighbor features are trusted only when the volunteer dataset covers T up to this lag.
-NEIGHBOR_MAX_LAG_HOURS = float(os.environ.get("KYIV_FORECAST_NEIGHBOR_MAX_LAG_H", "1.0"))
+# The models see the world as it was on their last training day, and war phases change fast.
+MODEL_MAX_AGE_DAYS = float(os.environ.get("KYIV_FORECAST_MODEL_MAX_AGE_DAYS", "7"))
+# A fresh download can still carry old content. The longest alert since 2022 lasted 12.7 h and the
+# longest quiet gap since 2025 was 6.3 days, so anything beyond these limits smells like a stuck source.
+MAX_PLAUSIBLE_ALERT_HOURS = 14.0
+MAX_PLAUSIBLE_QUIET_HOURS = 7 * 24.0
 
 _MODEL_CACHE: Dict[Tuple[str, int], Any] = {}
 
@@ -53,6 +67,31 @@ def _load_model(path: Path) -> Any:
         model = joblib.load(path)
         _MODEL_CACHE[key] = model
     return model
+
+
+def _content_warnings(
+    is_active: bool,
+    active_min: float,
+    hours_since_end: float,
+    alerts_df: pd.DataFrame,
+    t_utc: pd.Timestamp,
+) -> List[str]:
+    """Spot a source that answers but stopped updating: file age alone cannot show that."""
+    if is_active and active_min > MAX_PLAUSIBLE_ALERT_HOURS * 60:
+        return [
+            f"За даними тривога триває вже {active_min / 60:.0f} год. Довшої за 13 год не було з 2022 року: "
+            f"схоже, джерело не оновлюється. Не покладайтеся на цей прогноз."
+        ]
+    known = alerts_df[alerts_df["started_at"] <= t_utc]
+    if not is_active and not known.empty:
+        quiet_h = (t_utc - known["finished_at"].max()).total_seconds() / 3600.0
+        if quiet_h > MAX_PLAUSIBLE_QUIET_HOURS:
+            return [
+                f"Остання тривога в даних була {quiet_h / 24:.0f} дн тому. Це незвично довго: "
+                f"перевірте, чи джерело оновлюється."
+            ]
+    return []
+
 
 _REL_OFFSET_REGEX = re.compile(
     r"^-\s*(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|год|m|min|mins|minute|minutes|хв|d|day|days|д)$"
@@ -175,7 +214,6 @@ class ForecastResult:
     display_tz: str = "Europe/Kyiv"
     moment_t_display: Optional[pd.Timestamp] = None
     window_end_display: Optional[pd.Timestamp] = None
-    model_variant: str = "full"
 
     def to_dict(self) -> Dict[str, Any]:
         disp_t = self.moment_t_display if self.moment_t_display is not None else self.moment_t_kyiv
@@ -202,7 +240,6 @@ class ForecastResult:
             "forecast_window_display": win_disp,
             "risk_code": self.risk_code,
             "risk_label": self.risk_label,
-            "model_variant": self.model_variant,
             "kyiv_status_at_T": {
                 "is_active": self.kyiv_status.is_active,
                 "active_started_at_kyiv": self.kyiv_status.active_started_at_kyiv,
@@ -306,7 +343,7 @@ class SystemStatus:
     volunteer_latest_event_utc: Optional[str]
     volunteer_age_hours: Optional[float]
     models_ready: bool
-    lightgbm_path: str
+    onset_model_path: str
     missing_models: List[str]
     metadata: Optional[Dict[str, Any]] = None
     test_metrics: Optional[Dict[str, Any]] = None
@@ -619,16 +656,8 @@ class AlertForecastService:
             vol_mtime = datetime.fromtimestamp(self.volunteer_path.stat().st_mtime, tz=UTC_TZ)
             volunteer_age_hours = max(0.0, (ref_now - vol_mtime).total_seconds() / 3600.0)
 
-        required_models = [
-            "lightgbm_calibrated.joblib",
-            "continuation_lightgbm.joblib",
-            "climatology_baseline.joblib",
-            "rolling_climatology_baseline.joblib",
-            "persistence_baseline.joblib",
-            "logistic_regression.joblib",
-        ]
-        missing_models = [m for m in required_models if not (self.models_dir / m).exists()]
-        models_ready = (self.models_dir / "lightgbm_calibrated.joblib").exists()
+        missing_models = [f for f in SERVED_MODEL_FILES.values() if not (self.models_dir / f).exists()]
+        models_ready = not missing_models
 
         metadata: Optional[Dict[str, Any]] = None
         metadata_path = self.models_dir / "metadata.json"
@@ -659,7 +688,7 @@ class AlertForecastService:
             volunteer_latest_event_utc=volunteer_latest_event_utc,
             volunteer_age_hours=volunteer_age_hours,
             models_ready=models_ready,
-            lightgbm_path=str(self.models_dir / "lightgbm_calibrated.joblib"),
+            onset_model_path=str(self.models_dir / ONSET_FILE),
             missing_models=missing_models,
             metadata=metadata,
             test_metrics=test_metrics,
@@ -760,6 +789,42 @@ class AlertForecastService:
             "neighbor_starts": [asdict(item) for item in neighbor_items],
         }
 
+    def _model_warnings(
+        self, t_utc: pd.Timestamp, ref_ts: pd.Timestamp, tz_obj: tzinfo, own_model: bool
+    ) -> List[str]:
+        """Check that the trained files fit this code, this machine and this moment T."""
+        path = self.models_dir / "metadata.json"
+        if own_model or not path.exists():
+            return []
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return ["Файл metadata.json пошкоджено: невідомо, коли навчено моделі."]
+
+        if meta.get("model_schema") != MODEL_SCHEMA:
+            raise ModelNotReadyError(
+                "Моделі навчено старішою версією програми.",
+                hint="Перенавчіть їх командою `./kyiv-forecast train`.",
+            )
+        out: List[str] = []
+        trained_with = meta.get("library_versions", {})
+        changed = [f"{k} {trained_with[k]} → {v}" for k, v in library_versions().items() if trained_with.get(k, v) != v]
+        if changed:
+            out.append(f"Бібліотеки змінилися після навчання ({', '.join(changed)}). Краще перенавчити моделі.")
+
+        until_raw = meta.get("served_trained_until")
+        if until_raw:
+            until = pd.Timestamp(until_raw)
+            age_days = (ref_ts - until).total_seconds() / 86400.0
+            if age_days > MODEL_MAX_AGE_DAYS:
+                out.append(f"Моделі навчено на даних {age_days:.0f}-денної давності. Запустіть `./kyiv-forecast train`.")
+            if t_utc < until:
+                out.append(
+                    f"Модель уже бачила цей момент під час навчання (до "
+                    f"{until.tz_convert(tz_obj).strftime('%Y-%m-%d %H:%M')}), тому це не чесна перевірка точності."
+                )
+        return out
+
     def predict(
         self,
         timestamp: Union[None, str, datetime, pd.Timestamp] = None,
@@ -782,14 +847,15 @@ class AlertForecastService:
                 hint="Вкажіть поточний або минулий момент часу (наприклад 'now', '18:00' або '-2h').",
             )
 
-        lgbm_path = Path(model_path) if model_path is not None else (self.models_dir / "lightgbm_calibrated.joblib")
-        if not lgbm_path.exists():
+        onset_path = Path(model_path) if model_path is not None else (self.models_dir / ONSET_FILE)
+        if not onset_path.exists():
             raise ModelNotReadyError(
-                f"Навчену модель не знайдено: {lgbm_path}",
+                f"Навчену модель не знайдено: {onset_path}",
                 hint="Спочатку навчіть моделі командою `./kyiv-forecast train`.",
             )
 
-        warnings: List[str] = []
+        cont_path = self.models_dir / CONTINUATION_FILE
+        warnings = self._model_warnings(t_utc, ref_ts, tz_obj, own_model=model_path is not None)
         snapshot_path = get_latest_snapshot(self.snapshots_dir)
         snap_ts = pd.Timestamp(parse_snapshot_timestamp(snapshot_path)) if snapshot_path else None
 
@@ -909,45 +975,17 @@ class AlertForecastService:
         neighbor_lag_h = (
             max(0.0, (t_utc - vol_cutoff).total_seconds() / 3600.0) if vol_cutoff is not None else None
         )
-        neighbors_stale = neighbor_lag_h is None or neighbor_lag_h > NEIGHBOR_MAX_LAG_HOURS
-
         feats_dict = extract_single_timestamp_features(t_utc, alerts_df, neighbor_df)
         X_single = pd.DataFrame([feats_dict])
         is_active = bool(feats_dict["kyiv_is_active_at_T"])
 
-        # Choose the model variant: neighbor features are only trustworthy when the volunteer
-        # dataset covers T; otherwise use the Kyiv-only twin trained without them.
-        model_variant = "full"
-        onset_path = lgbm_path
-        cont_path = self.models_dir / "continuation_lightgbm.joblib"
-        if neighbors_stale and model_path is None:
-            kyiv_only_onset = self.models_dir / "lightgbm_calibrated_kyiv_only.joblib"
-            kyiv_only_cont = self.models_dir / "continuation_lightgbm_kyiv_only.joblib"
-            lag_txt = f"{neighbor_lag_h:.1f} год" if neighbor_lag_h is not None else "невідомо"
-            cutoff_txt = vol_cutoff.strftime("%Y-%m-%d %H:%M UTC") if vol_cutoff is not None else "—"
-            if kyiv_only_onset.exists():
-                model_variant = "kyiv_only"
-                onset_path = kyiv_only_onset
-                if kyiv_only_cont.exists():
-                    cont_path = kyiv_only_cont
-                warnings.append(
-                    f"Дані сусідніх областей (eTryvoga) відстають від T на {lag_txt} (до {cutoff_txt}); "
-                    f"використано модель лише за даними Києва."
-                )
-            else:
-                warnings.append(
-                    f"Дані сусідніх областей (eTryvoga) відстають від T на {lag_txt} (до {cutoff_txt}), "
-                    f"а Kyiv-only модель відсутня: прогноз може бути заниженим. "
-                    f"Перенавчіть моделі (`./kyiv-forecast train`)."
-                )
+        onset_model = _load_model(onset_path)
+        prob_lgbm = float(onset_model.predict_proba(X_single)[0])
+        prob_raw = float(onset_model.predict_proba_raw(X_single)[0]) if hasattr(onset_model, "predict_proba_raw") else prob_lgbm
 
-        lgbm = _load_model(onset_path)
-        prob_lgbm = float(lgbm.predict_proba(X_single)[0])
-        prob_raw = float(lgbm.predict_proba_raw(X_single)[0]) if hasattr(lgbm, "predict_proba_raw") else prob_lgbm
-
-        clim_path = self.models_dir / "climatology_baseline.joblib"
-        rclim_path = self.models_dir / "rolling_climatology_baseline.joblib"
-        pers_path = self.models_dir / "persistence_baseline.joblib"
+        clim_path = self.models_dir / CLIMATOLOGY_FILE
+        rclim_path = self.models_dir / ROLLING_FILE
+        pers_path = self.models_dir / PERSISTENCE_FILE
         prob_clim = float(_load_model(clim_path).predict_proba(X_single)[0]) if clim_path.exists() else 0.14
         prob_pers = float(_load_model(pers_path).predict_proba(X_single)[0]) if pers_path.exists() else 0.50
 
@@ -966,6 +1004,7 @@ class AlertForecastService:
         active_dur = float(feats_dict["kyiv_active_duration_min_at_T"])
         hours_since_end = float(feats_dict["kyiv_hours_since_last_end"])
         minutes_last_24h = float(feats_dict["kyiv_minutes_last_24h"])
+        warnings.extend(_content_warnings(is_active, active_dur, hours_since_end, alerts_df, t_utc))
 
         known_alerts = alerts_df[alerts_df["started_at"] <= t_utc]
         active_started_kyiv: Optional[str] = None
@@ -1085,5 +1124,4 @@ class AlertForecastService:
             display_tz=tz_label,
             moment_t_display=t_disp,
             window_end_display=t_next_disp,
-            model_variant=model_variant,
         )

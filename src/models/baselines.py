@@ -93,7 +93,8 @@ class PersistenceBaseline:
 class LogisticRegressionModel:
     """Pure-onset L2-regularized logistic regression with log1p transforms & regime calibration."""
 
-    def __init__(self, C: float = 0.2, random_state: int = 42):
+    def __init__(self, C: float = 0.2, random_state: int = 42, exclude_cols: Optional[List[str]] = None):
+        self.exclude_cols = list(exclude_cols or [])
         self.C = C
         self.random_state = random_state
         self.feature_names_: List[str] = []
@@ -122,7 +123,7 @@ class LogisticRegressionModel:
 
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "LogisticRegressionModel":
         X_inact, y_inact = self._filter_inactive(X, y)
-        cols = [c for c in X.columns if c not in _LR_EXCLUDED_COLS]
+        cols = [c for c in X.columns if c not in _LR_EXCLUDED_COLS | set(self.exclude_cols)]
         self.feature_names_ = cols if cols else list(X.columns)
         self.calibrator_ = None
         self.pipeline_.fit(self._prepare_design_matrix(X_inact), y_inact)
@@ -139,7 +140,7 @@ class LogisticRegressionModel:
         X_tr0, y_tr0 = self._filter_inactive(X_train, y_train)
         X_va0, y_va0 = self._filter_inactive(X_val, y_val)
 
-        cols = [c for c in X_train.columns if c not in _LR_EXCLUDED_COLS]
+        cols = [c for c in X_train.columns if c not in _LR_EXCLUDED_COLS | set(self.exclude_cols)]
         self.feature_names_ = cols if cols else list(X_train.columns)
         self.pipeline_.fit(self._prepare_design_matrix(X_tr0), y_tr0)
 
@@ -168,22 +169,25 @@ class LogisticRegressionModel:
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        return self._predict(X, calibrated=True)
+
+    def predict_proba_raw(self, X: pd.DataFrame) -> np.ndarray:
+        """Score before the 14-day calibration (shown next to the final number)."""
+        return self._predict(X, calibrated=False)
+
+    def _predict(self, X: pd.DataFrame, calibrated: bool) -> np.ndarray:
         out = np.ones(len(X), dtype=float)
         if "kyiv_is_active_at_T" in X.columns:
-            inact_mask = (X["kyiv_is_active_at_T"].to_numpy() == 0.0)
+            inactive = X["kyiv_is_active_at_T"].to_numpy() == 0.0
         else:
-            inact_mask = np.ones(len(X), dtype=bool)
+            inactive = np.ones(len(X), dtype=bool)
 
-        if np.any(inact_mask):
-            X_inact = X.loc[inact_mask]
-            raw_probs = self.pipeline_.predict_proba(self._prepare_design_matrix(X_inact))[:, 1]
-            if self.calibrator_ is not None and "kyiv_onset_rate_14d" in X_inact.columns:
-                out[inact_mask] = self.calibrator_.predict(
-                    raw_probs,
-                    X_inact["kyiv_onset_rate_14d"].to_numpy(),
-                )
-            else:
-                out[inact_mask] = raw_probs
+        if np.any(inactive):
+            X_in = X.loc[inactive]
+            probs = self.pipeline_.predict_proba(self._prepare_design_matrix(X_in))[:, 1]
+            if calibrated and self.calibrator_ is not None and "kyiv_onset_rate_14d" in X_in.columns:
+                probs = self.calibrator_.predict(probs, X_in["kyiv_onset_rate_14d"].to_numpy())
+            out[inactive] = probs
 
         return np.clip(out, 1e-6, 1.0 - 1e-6)
 
@@ -233,3 +237,36 @@ class ContinuationLogisticModel:
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         probs = self.pipeline_.predict_proba(self._design(X))[:, 1]
         return np.clip(probs, 1e-6, 1.0 - 1e-6)
+
+
+class DurationTableBaseline:
+    """P(still active at T+1h) looked up by how long the alert has already lasted.
+
+    Eight duration bins over the trailing year, smoothed toward the overall rate. No ML: a
+    continuation model has to beat this table, not only the plain 14-day rate.
+    """
+
+    BINS = (-1.0, 15.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, np.inf)
+    HISTORY = pd.Timedelta(days=365)
+    SMOOTH_HOURS = 10.0
+
+    def __init__(self) -> None:
+        self.rates_: np.ndarray = np.full(len(self.BINS) - 1, 0.5)
+
+    def _bin(self, X: pd.DataFrame) -> np.ndarray:
+        dur = X["kyiv_active_duration_min_at_T"].to_numpy(dtype=float)
+        return np.clip(np.searchsorted(self.BINS, dur, side="left") - 1, 0, len(self.rates_) - 1)
+
+    def fit(self, X: pd.DataFrame, y_cont: pd.Series) -> "DurationTableBaseline":
+        mask = ((X["kyiv_is_active_at_T"] == 1) & (X.index >= X.index.max() - self.HISTORY)).to_numpy()
+        if not mask.any():
+            return self
+        y = y_cont.to_numpy(dtype=float)[mask]
+        bins = self._bin(X.loc[mask])
+        n = np.bincount(bins, minlength=len(self.rates_))
+        hits = np.bincount(bins, weights=y, minlength=len(self.rates_))
+        self.rates_ = (hits + self.SMOOTH_HOURS * y.mean()) / (n + self.SMOOTH_HOURS)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        return self.rates_[self._bin(X)]

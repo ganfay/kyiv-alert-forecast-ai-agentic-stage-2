@@ -50,10 +50,10 @@ def _guard_snapshot_and_prepare_arrays(
     )
     if effective_snap is not None:
         snap_utc = _ensure_utc_ts(effective_snap)
-        if grid_utc.max() > snap_utc:
+        if grid_utc.max() + pd.Timedelta(hours=1) > snap_utc:
             raise ValueError(
-                f"Cannot compute target past snapshot observation time: "
-                f"grid.max()={grid_utc.max()} > snapshot_time_utc={snap_utc}."
+                f"Cannot compute target past snapshot observation time: the last hour "
+                f"[{grid_utc.max()}, +1h) is not fully observed at snapshot_time_utc={snap_utc}."
             )
 
     if alerts_df.empty:

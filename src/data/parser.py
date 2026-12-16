@@ -26,6 +26,8 @@ NEIGHBOR_REGIONS: List[str] = [
     "Житомирська область",
 ]
 
+MAX_UNREADABLE_ROWS_SHARE = 0.01
+
 _TIME_REGEX = re.compile(r"(\d{2}):(\d{2})\s+(\d{2})\.(\d{2})\.(\d{2})")
 _DAYS_REGEX = re.compile(r"(\d+)\s*(?:дн\w*|день|доб\w*|діб)")
 _HOURS_REGEX = re.compile(r"(\d+)\s*год\w*")
@@ -123,20 +125,24 @@ def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
 
     rows = table.find_all("tr")
     raw_events = []
+    skipped = 0
 
     # Table rows format:
     # <td>17:45 12.10.26</td> <td>🟢 Відбій тривоги</td> <td> 7 хвилин </td>
     # <td>17:38 12.10.26</td> <td>🔴 Повітряна тривога!</td> <td></td>
     for tr in rows:
         tds = tr.find_all("td")
-        if len(tds) < 2:
+        if len(tds) < 2:  # header or spacer row
             continue
         time_text = tds[0].get_text(strip=True)
         type_text = tds[1].get_text(strip=True)
         dur_text = tds[2].get_text(strip=True) if len(tds) >= 3 else ""
 
         m = _TIME_REGEX.match(time_text)
-        if not m:
+        is_start = "Повітряна тривога" in type_text
+        is_end = "Відбій" in type_text
+        if not m or not (is_start or is_end):
+            skipped += 1
             continue
         hh, mm, dd, month, yy = map(int, m.groups())
         year = 2000 + yy
@@ -145,10 +151,16 @@ def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
         raw_events.append(
             {
                 "dt_naive": dt_naive,
-                "is_start": "Повітряна тривога" in type_text,
-                "is_end": "Відбій" in type_text,
+                "is_start": is_start,
+                "is_end": is_end,
                 "dur_sec": _parse_kd_duration_seconds(dur_text),
             }
+        )
+
+    # A changed page must fail loudly: half-read history would look like quiet weeks.
+    if skipped > MAX_UNREADABLE_ROWS_SHARE * (skipped + len(raw_events)):
+        raise ValueError(
+            f"Kyiv Digital page format has changed: {skipped} of {skipped + len(raw_events)} rows are unreadable."
         )
 
     # Rows in HTML are in reverse chronological order (newest first).
@@ -187,6 +199,8 @@ def parse_kyiv_digital_html(html_source: Union[str, Path]) -> pd.DataFrame:
                     start_utc=current_start_utc,
                     expected_dur_sec=ev["dur_sec"],
                 )
+                if end_utc < current_start_utc:
+                    logger.warning("All-clear %s is earlier than its start %s.", end_utc, current_start_utc)
                 if end_utc <= current_start_utc:
                     # Sub-minute alert where HTML start and all-clear share the same HH:MM
                     sub_sec = (
@@ -298,6 +312,9 @@ def parse_volunteer_neighbor_starts(
         df = csv_source.copy()
     else:
         df = pd.read_csv(csv_source, usecols=["region", "started_at"])
+        absent = [r for r in regions if r not in set(df["region"])]
+        if absent:
+            logger.warning("Regions missing from the volunteer dataset (renamed?): %s", ", ".join(absent))
 
     # Filter to requested neighbor regions
     df = df[df["region"].isin(regions)].copy()

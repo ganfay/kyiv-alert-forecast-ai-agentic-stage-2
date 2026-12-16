@@ -14,7 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.fetcher import ProgressCallback
-
+from src.models.registry import ONSET_FILE
 from src.service import (
     AlertForecastService,
     ForecastError,
@@ -23,6 +23,10 @@ from src.service import (
     resolve_timezone,
 )
 from src.train_and_evaluate import run_backtest, run_training
+
+
+# `train` re-downloads data older than this, so "run it daily" really means new data.
+TRAIN_DATA_MAX_AGE_SECONDS = 6 * 3600.0
 
 
 class _Palette:
@@ -173,10 +177,8 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
                 f"(шанс відбою за 1 год: {clear_pct})"
             )
     else:
-        variant = "LightGBM + Regime" if res.model_variant == "full" else "Kyiv-only LGBM"
-        cal_label = f"Калібрована ({variant}):".ljust(33)
-        lines.append(f"    ├─ {cal_label}{res.prob_calibrated * 100:5.1f}%")
-        lines.append(f"    ├─ Сира оцінка (Raw LightGBM):      {res.prob_raw * 100:5.1f}%")
+        lines.append(f"    ├─ {'Калібрована (лог. регресія):':<34}{res.prob_calibrated * 100:5.1f}%")
+        lines.append(f"    ├─ Сира оцінка (без калібрування): {res.prob_raw * 100:5.1f}%")
         lines.append(f"    ├─ Кліматологія 14д (Rolling):      {res.prob_rolling_climatology * 100:5.1f}%")
         lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
         lines.append(f"    └─ Історична база (Climatology):    {res.prob_climatology * 100:5.1f}%")
@@ -209,6 +211,12 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
             lines.append(pal.dim(f"       ... ще {extra} подій за останні 3 год"))
     else:
         lines.append(pal.dim("       • За останні 3 год стартів у сусідніх областях не зафіксовано."))
+    lag_h = res.freshness.neighbor_data_lag_hours
+    if lag_h is None or lag_h > 0.5:
+        lines.append(
+            pal.dim("       ℹ️  Ці дані публікують із запізненням: «0» може означати «ще не опубліковано». "
+                    "На прогноз вони не впливають.")
+        )
 
     if res.warnings:
         lines.append(pal.dim(thin))
@@ -253,7 +261,7 @@ def render_status(st: SystemStatus, pal: _Palette) -> str:
         lines.append(f"  🛰️  eTryvoga CSV:       {pal.red('ВІДСУТНІЙ')} (запустіть `./kyiv-forecast sync`)")
 
     if st.models_ready:
-        lines.append(f"  🤖 Моделі (LightGBM):  {pal.green('ГОТОВІ')}")
+        lines.append(f"  🤖 Моделі:             {pal.green('ГОТОВІ')}")
         if st.metadata:
             lines.append(
                 f"     Навчання:           {st.metadata.get('trained_at_utc', '-')[:19]} UTC "
@@ -280,7 +288,7 @@ def render_status(st: SystemStatus, pal: _Palette) -> str:
                 )
     else:
         lines.append(
-            f"  🤖 Моделі (LightGBM):  {pal.red('НЕ НАВЧЕНІ')} (відсутні: {', '.join(st.missing_models)})"
+            f"  🤖 Моделі:             {pal.red('НЕ НАВЧЕНІ')} (відсутні: {', '.join(st.missing_models)})"
         )
         lines.append(pal.dim("     Підказка: запустіть `./kyiv-forecast train`"))
 
@@ -464,7 +472,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model-path",
         type=str,
         default=None,
-        help="Шлях до власного файлу навченої моделі LightGBM (.joblib).",
+        help="Шлях до власного файлу навченої моделі (.joblib).",
     )
     p_pred.add_argument("--json", action="store_true", help="Вивести результат у форматі JSON.")
 
@@ -522,7 +530,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "-r",
         "--refresh",
         action="store_true",
-        help="Оновити обидва датасети перед навчанням.",
+        help="Оновити обидва датасети перед навчанням, навіть якщо вони свіжі.",
+    )
+    p_train.add_argument(
+        "--offline",
+        action="store_true",
+        help="Навчати на локальному кеші, навіть якщо він старий (без мережі).",
     )
     p_train.add_argument(
         "--latest",
@@ -632,7 +645,7 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
             if (
                 not args.offline
                 and args.model_path is None
-                and not (svc.models_dir / "lightgbm_calibrated.joblib").exists()
+                and not (svc.models_dir / ONSET_FILE).exists()
             ):
                 print(
                     "⚡ Перший запуск з нуля: завантажую свіжі дані та навчаю моделі...",
@@ -645,6 +658,7 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
                     volunteer_path=svc.volunteer_path,
                     reports_dir=svc.models_dir.parent,
                     progress_callback=progress_cb,
+                    max_age_seconds=TRAIN_DATA_MAX_AGE_SECONDS,
                     quiet=True,
                 )
                 bootstrapped = True
@@ -707,6 +721,7 @@ def main(argv: Optional[List[str]] = None, service: Optional[AlertForecastServic
                 reports_dir=svc.models_dir.parent,
                 progress_callback=_make_stderr_progress(pal),
                 production_refit=not args.no_production_refit,
+                max_age_seconds=None if args.offline else TRAIN_DATA_MAX_AGE_SECONDS,
             )
             return 0
 
