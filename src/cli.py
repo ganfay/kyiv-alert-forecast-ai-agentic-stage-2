@@ -178,7 +178,7 @@ def render_forecast(res: ForecastResult, pal: _Palette) -> str:
             )
     else:
         lines.append(f"    ├─ {'Калібрована (лог. регресія):':<34}{res.prob_calibrated * 100:5.1f}%")
-        lines.append(f"    ├─ Сира оцінка (без калібрування): {res.prob_raw * 100:5.1f}%")
+        lines.append(f"    ├─ Сира оцінка (без калібрування):  {res.prob_raw * 100:5.1f}%")
         lines.append(f"    ├─ Кліматологія 14д (Rolling):      {res.prob_rolling_climatology * 100:5.1f}%")
         lines.append(f"    ├─ Інерція (Persistence):           {res.prob_persistence * 100:5.1f}%")
         lines.append(f"    └─ Історична база (Climatology):    {res.prob_climatology * 100:5.1f}%")
