@@ -80,10 +80,11 @@ def test_backtest_never_tunes_on_its_test_window(tmp_path, synthetic_pipeline, s
 
 def test_training_scores_old_models_but_serves_the_refit(tmp_path, synthetic_pipeline, suite_calls):
     fits, evals = suite_calls
-    tae.run_training(reports_dir=tmp_path, quiet=True)
+    meta = tae.run_training(reports_dir=tmp_path, quiet=True)
     (train, val), (train_full, val_full) = fits
     _assert_chronological(train, val, evals[0])
     assert val_full.max() >= evals[0].max()  # the second fit uses everything
+    assert val_full.max() + pd.Timedelta(hours=1) == pd.Timestamp(meta["served_trained_until"])
     for fname in SERVED_MODEL_FILES.values():
         assert joblib.load(tmp_path / "models" / fname).fit_number == 2, fname
 

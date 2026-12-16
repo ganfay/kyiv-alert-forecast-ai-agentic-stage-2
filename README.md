@@ -62,7 +62,7 @@ Walk-forward backtest, 12 windows × 28 days (2025-12-29 → 2026-11-30). Models
 | | Duration table (no ML) | +5.1% [+0.0, +10.7] | +1.3% [−4.4, +7.4] |
 | | LightGBM + neighbors (not available live) | +15.5% [+8.5, +24.9] | +3.3% [−3.4, +10.4] |
 
-**In short:** siren history alone gives a small, real improvement over the recent base rate, not more. For alert duration the live model is about as good as a simple table.
+**In short:** siren history alone gives at most a small improvement over the recent base rate. For alert duration the live model is about as good as a simple table.
 
 The live models were chosen after seeing these 12 windows, so they were also scored on 16 later days (2026-11-30 → 2026-12-16): +0.5% [−2.6, +4.0] for new alerts and +16% [+5, +30] for duration, only 63 hours. The duration table did better there (+24%). This is too little data for a final answer.
 
@@ -73,7 +73,7 @@ Full numbers: `reports/backtest.json`, `reports/unseen_days_check.json`; fixed-w
 ## Tests
 
 ```bash
-pytest -q     # 73 tests, offline, no data needed
+pytest -q     # 80 tests, offline, no data needed
 ```
 
 ## Limitations
